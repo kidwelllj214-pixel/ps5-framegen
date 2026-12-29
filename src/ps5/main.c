@@ -219,8 +219,9 @@ static void run_demo(void) {
     fg_perf_init(&present_perf);
     memset(&stats_total, 0, sizeof(stats_total));
 
-    /* initial source frame at tick 0 into 'cur' (fb) */
+    /* initial source frame at tick 0: prev and cur both hold frame 0 */
     fg_scene_render(buf_b, w, h, w, tick++);
+    memcpy(buf_a, buf_b, bytes);
     t_start = now_ns();
     fg_pacing_init(&pacing, interval_ns, t_start);
 
