@@ -36,17 +36,22 @@ jobs:
           echo "PS5_PAYLOAD_SDK=$SDK_DIR" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=/usr/bin/llvm-config-18" >> "$GITHUB_ENV"
 
-      - name: Build framegen.elf
+      - name: Build framegen.elf variants
         run: |
-          make -j2
-          file framegen.elf
+          make -j2 MODE=selftest
+          make -j2 MODE=demo
+          make -j2 MODE=probe
+          file framegen.elf framegen-demo.elf framegen-probe.elf
           readelf -h framegen.elf | sed -n '1,20p'
 
       - name: Upload ELF artifact
         uses: actions/upload-artifact@v4
         with:
           name: framegen-elf-${{ github.sha }}
-          path: framegen.elf
+          path: |
+            framegen.elf
+            framegen-demo.elf
+            framegen-probe.elf
           if-no-files-found: error
 
   release:
@@ -67,15 +72,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum dist/framegen.elf
-          SHA256=$(sha256sum dist/framegen.elf | awk '{print $1}')
+          cd dist
+          sha256sum framegen.elf framegen-demo.elf framegen-probe.elf
+          SUMS=$(sha256sum framegen.elf framegen-demo.elf framegen-probe.elf | tr '\n' ';')
+          cd ..
+          ASSETS="dist/framegen.elf dist/framegen-demo.elf dist/framegen-probe.elf"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            gh release create "${GITHUB_REF_NAME}" dist/framegen.elf \
+            gh release create "${GITHUB_REF_NAME}" $ASSETS \
               --title "ps5-framegen ${GITHUB_REF_NAME}" \
-              --notes "Automated build of framegen.elf from ${GITHUB_SHA}. SHA-256: \`${SHA256}\`. See README and docs/COMPATIBILITY.md."
+              --notes "Automated build from ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} See README and docs/COMPATIBILITY.md."
           else
             gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
-            gh release create nightly dist/framegen.elf --prerelease \
+            gh release create nightly $ASSETS --prerelease \
               --title "Nightly build (main)" \
-              --notes "Rolling build of main @ ${GITHUB_SHA}. SHA-256: \`${SHA256}\`. Experimental; see docs/COMPATIBILITY.md and docs/TESTING.md."
+              --notes "Rolling build of main @ ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} Experimental; see docs/COMPATIBILITY.md and docs/TESTING.md."
           fi

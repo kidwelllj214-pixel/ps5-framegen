@@ -4,7 +4,12 @@ A research prototype for **screen-space frame generation on PlayStation 5 homebr
 
 Repository: <https://github.com/kidwelllj214-pixel/ps5-framegen>
 
-**Download:** every successful `main` build is published as the rolling **nightly** prerelease on the [Releases page](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) (`framegen.elf` + SHA-256 in notes). Tagged `v*` builds create normal releases. Action artifacts stay available under Actions.
+**Download:** every successful `main` build is published on the [Releases page](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) as the rolling **nightly** prerelease, with three ready-to-send payloads:
+- `framegen.elf` — default mode `selftest`
+- `framegen-demo.elf` — default mode `demo` (standalone 30→60 demo; close GTA VI first)
+- `framegen-probe.elf` — default mode `probe` (read-only GTA VI inspection; run with GTA VI open)
+
+Release notes list each file's SHA-256. Tagged `v*` builds create normal releases. Action artifacts stay available under Actions.
 
 > **Status:** early research prototype (`v0.1.0`). The CPU interpolation engine, scheduler, tiled VideoOut presenter, diagnostic selftest and read-only GTA VI probe are implemented. A live hook into a retail (execute-only) GTA VI process is **not** implemented — the probe tells us whether the data-only surface for one exists. Read `docs/COMPATIBILITY.md` before expecting in-game results.
 

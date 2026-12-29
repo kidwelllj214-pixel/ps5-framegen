@@ -29,6 +29,10 @@
 #define MODE_FILE "/data/ps5-framegen/mode"
 #define CFG_FILE  "/data/ps5-framegen/demo.cfg"
 
+#ifndef FG_DEFAULT_MODE
+#define FG_DEFAULT_MODE "selftest"
+#endif
+
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -315,7 +319,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && argv[1] && argv[1][0]) {
         snprintf(mode, sizeof(mode), "%s", argv[1]);
     } else if (read_mode_file(mode, sizeof(mode)) != 0) {
-        snprintf(mode, sizeof(mode), "selftest");
+        snprintf(mode, sizeof(mode), "%s", FG_DEFAULT_MODE);
     }
     trim_line(mode);
 
