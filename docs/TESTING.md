@@ -32,6 +32,16 @@ seconds=20
 
 `mode=motion` enables block-matching compensation (heavier, better on moving content). `seconds` is 1–300.
 
+For `probe`, optionally create `/data/ps5-framegen/probe.cfg` to change the memory scan:
+
+```
+budget_mb=2048
+small_vma_mb=32
+scan_ro=1
+```
+
+`budget_mb` is the total bytes scanned (1–12288, default 2048). `small_vma_mb` sets the "small VMA" pass threshold (1–256, default 32): readable VMAs up to that size are scanned first, then the rest. `scan_ro=0` restricts the scan to writable VMAs only (default scans all readable VMAs, including read-only ones).
+
 ## 4. Send the payload
 
 - With the SDK tool: `make send PS5_HOST=<console-ip>` (sends to port 9021).
@@ -49,7 +59,7 @@ Fetch the log with FTP or `cat /data/ps5-framegen/framegen.log` via a shell payl
 ### `selftest` — what to look for
 
 ```
-INFO ps5-framegen v0.1.0 starting (mode=selftest, ...)
+INFO ps5-framegen v0.2.0 starting (mode=selftest, ...)
 INFO kernel args: fw=0x14420000
 INFO selftest: blend  MSE=...
 INFO selftest: motion MSE=... moving_blocks=.../...
@@ -74,19 +84,33 @@ INFO probe: eboot.bin handle=... mapbase=0x...
 INFO probe: libSceVideoOut base=0x... SubmitFlip=0x... SubmitEopFlip=0x...
 INFO probe: libSceAgc base=0x...
 INFO probe: libSceGnmDriver base=0x... SubmitCommandBuffers=0x... SubmitAndFlip=0x...
-INFO probe: eboot .text VMA [...] prot=0x... read_rc=0 bytes=0000000000000000... (execute-only VMA)
-INFO probe: VMAs total=... rw=... scanned_bytes=... GOT_hits=...
+INFO probe: eboot .text VMA [...] prot=0x4 read_rc=0 bytes=0000000000000000... (execute-only VMA)
+INFO probe: VMAs total=... rw=... readable=... readable_bytes=...
+INFO probe: code sceVideoOutSubmitFlip VMA [...] prot=0x... read_rc=... bytes=... (...)
+INFO probe: code sceGnmSubmitCommandBuffers VMA [...] prot=0x... read_rc=... bytes=... (...)
+INFO probe: scan cfg budget_mib=2048 small_vma_mib=32 scan_ro=1
+INFO probe: scan progress scanned_mib=512 vmas=... hits=... elapsed_ms=...
+INFO probe: scan done vmas_scanned=... scanned_bytes=... skipped_vmas=... skipped_bytes=... copy_fail=... hits=... budget_bytes=... elapsed_ms=...
 INFO probe: target sceVideoOutSubmitFlip addr=0x... hits=...
 INFO probe: target sceGnmSubmitCommandBuffers addr=0x... hits=...
-INFO probe: data-only hook surface PRESENT ...
+INFO probe: data-only hook surface PRESENT (N pointer(s) in readable memory)
+INFO probe: done, GTA VI processes=1
 ```
-or `no import pointer found ...` / `no GTA VI process ...`.
+or
+```
+INFO probe: no import pointer found in scanned readable memory (scanned_bytes=... of readable_bytes=..., budget_exhausted=yes|no)
+```
+or `no GTA VI process ...`.
 
 Interpretation:
 
-- `prot` without bit 0 (read) = execute-only VMA; `bytes=0000…` confirms XOM.
+- `prot=0x4` for the eboot `.text` VMA (no read bit) and `bytes=0000…` confirms XOM. Observed on the user's 14.42 console with GTA VI 01.003.001 (`PPSA01547`, pid 485).
 - `SubmitFlip=0` (or `SubmitCommandBuffers=0`) means symbol resolution failed for that module (module not loaded in that process or lookup failed).
-- `GOT_hits>0` lists up to 24 candidate addresses with the target name; per-target `hits=` gives totals. These are findings for the next development step, not an active hook.
+- `probe: code <name> VMA [...] prot=...` shows whether the resolved system function itself lives in readable or execute-only memory — useful for deciding where a hook can go.
+- `GOT?` lines (up to 48 logged) list candidate addresses in readable memory with the VMA protection and path. Per-target `hits=` give totals.
+- `scanned_bytes` vs `readable_bytes` and `budget_exhausted` tell you whether the scan covered all readable memory or stopped at the budget (`probe.cfg`).
+- These are findings for the next development step, not an active hook.
+- v0.1.1 on the user's console reported: 1047 VMAs, 347 RW, 512 MiB scanned (cap reached), `GOT_hits=0`.
 - If kernel R/W is unavailable, the log warns and no process details appear. In that case `selftest` still works.
 
 ### `demo` — verifying frames are actually generated
@@ -95,9 +119,11 @@ Expect:
 
 ```
 INFO demo: 1920x1080 source=30 fps target=60 fps mode=blend seconds=20
-INFO VideoOut opened: 1920x1080 handle=... direct=64 MiB
+INFO VideoOut opened: 1920x1080 handle=... direct=9043968 bytes (slot=9043968, buffers=1)
 INFO demo: DONE frames=... real=... generated=... hold=... elapsed=... out_fps=... gen_avg=... ms ...
 ```
+
+`buffers=1` means the single-buffer fallback was used (on the user's 14.42 console the 2-buffer request was refused with `rc=0x80020023`).
 
 Checks that frame generation is operating:
 

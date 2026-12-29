@@ -11,7 +11,7 @@ Repository: <https://github.com/kidwelllj214-pixel/ps5-framegen>
 
 Release notes list each file's SHA-256. Tagged `v*` builds create normal releases. Action artifacts stay available under Actions.
 
-> **Status:** early research prototype (`v0.1.0`). The CPU interpolation engine, scheduler, tiled VideoOut presenter, diagnostic selftest and read-only GTA VI probe are implemented. A live hook into a retail (execute-only) GTA VI process is **not** implemented — the probe tells us whether the data-only surface for one exists. Read `docs/COMPATIBILITY.md` before expecting in-game results.
+> **Status:** research prototype (`v0.2.0`). The CPU interpolation engine, scheduler, tiled VideoOut presenter, diagnostic selftest and read-only GTA VI probe are implemented. The v0.1.1 payloads were run on a jailbroken 14.42 console: `probe` confirmed GTA VI `PPSA01547` is execute-only and found no hook pointer in the first 512 MiB of writable memory; `demo` ran at 60 fps by its log (visual output over the home screen unconfirmed). v0.2.0 widens the probe to a two-pass scan of all readable memory (including read-only) within a configurable budget. A live hook into a retail (execute-only) GTA VI process is **not** implemented yet. Read `docs/COMPATIBILITY.md` before expecting in-game results.
 
 ## What is implemented
 
@@ -21,9 +21,9 @@ Release notes list each file's SHA-256. Tagged `v*` builds create normal release
 | `src/core/pacing.c` — source/display scheduler | Implemented, host-tested | Real / generated / hold decisions + alpha |
 | `src/core/tilemap.c` — PS5 VideoOut tiled framebuffer layout | Implemented, host-tested | Layout derived from the PS5 SDL driver |
 | `src/core/perf.c`, `scene.c` | Implemented | Timing stats, deterministic benchmark/demo scenes |
-| `src/ps5/videoout.c` — standalone VideoOut presenter | Implemented, compiles; **not yet hardware-tested** | Opens its own 1080p output; does not touch a game |
-| `src/ps5/main.c` modes `selftest`, `demo` | Implemented | `demo` = 30 fps source → 60 fps output with generated frames |
-| `src/ps5/sysprobe.c` mode `probe` | Implemented, **not yet hardware-tested** | Read-only: process/title ID, XOM check, libSceVideoOut resolution, RW-VMA pointer scan |
+| `src/ps5/videoout.c` — standalone VideoOut presenter | Implemented; hardware-run in `demo` | Opens its own 1080p output (single-buffer fallback when the 2-buffer request is refused); does not touch a game. Visual output while VSH home screen is active is unconfirmed |
+| `src/ps5/main.c` modes `selftest`, `demo` | `demo` implemented and hardware-run; `selftest` not hardware-tested | `demo` = 30 fps source → 60 fps output with generated frames (log: 1200 flips / 20 s, 600 generated, 60.0 fps) |
+| `src/ps5/sysprobe.c` mode `probe` | Implemented; v0.1.1 hardware-tested, v0.2.0 wider scan pending hardware run | Read-only: process/title ID, XOM check, symbol resolution + code VMA check, readable-VMA pointer scan (small VMAs first, RW + read-only, configurable budget) |
 | Live in-game attach/hook for GTA VI | **Not implemented** | Requires a data-only hook and injected runtime; see `docs/COMPATIBILITY.md` |
 | GPU (RDNA2) compute interpolation shader | **Not implemented** | The engine is CPU-only in this version |
 
@@ -74,10 +74,17 @@ These are from the actual GitHub Actions `host-tests` run, not estimates:
 
 Host CPU ≠ PS5 Zen 2 CPU; the payload's `selftest` prints the corresponding on-device numbers. All other checks pass, including scheduler simulations: 30→60 (60 real + 60 generated per 2 s), 40→60 (80 real + 40 generated per 2 s) and 60→120 (120 real + 120 generated per 2 s) with zero holds, plus tilemap bijection and buffer fit.
 
+### Measured on hardware (jailbroken 14.42 console, GTA VI `PPSA01547` / 01.003.001)
+
+- `probe` v0.1.1 found GTA VI pid 485 (`PPSA01547`), confirmed eboot `.text` is execute-only (`prot=0x4`, read bytes zeros), resolved `libSceVideoOut` and `libSceGnmDriver` flip functions, and found `GOT_hits=0` in 512 MiB of scanned writable memory (1047 VMAs, 347 RW).
+- `demo` v0.1.1 log: 1200 frames in 20.01 s, 600 real + 600 generated, 0 holds, out_fps 60.0, using the 9,043,968-byte single-buffer VideoOut fallback. The visual image was not observed over the PS5 home screen.
+
+Details and caveats: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+
 ## Compatibility summary
 
-- **Firmware 14.42:** payload is built with the SDK `crt` that contains the `0x14420000` (14.42) kernel profile, exactly as other 14.42-compatible payloads do. On-device status: *compile-verified via CI; runtime not yet verified by the author.*
-- **GTA VI 01.003.001 (retail PS Store digital):** no in-game frame generation is claimed. The `probe` mode exists to measure the actual requirements on your console (XOM state, symbol resolution, GOT surface) without modifying the game. Full analysis: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+- **Firmware 14.42:** payload is built with the SDK `crt` that contains the `0x14420000` (14.42) kernel profile. **Runtime verified on hardware:** `probe` and `demo` ran on a jailbroken 14.42 console (kernel reported `fw=0x14420001`).
+- **GTA VI 01.003.001 (retail PS Store digital):** no in-game frame generation is claimed. On the user's console the read-only probe found the game as `PPSA01547`, confirmed XOM (`prot=0x4`, reads return zeros), resolved the VideoOut/Gnm flip symbols, and found no GOT pointer in the first 512 MiB of writable memory scanned; v0.2.0 widens the scan to all readable memory. Full analysis: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 - **Technical background and algorithm choices:** [`docs/RESEARCH.md`](docs/RESEARCH.md).
 
 ## Repository layout

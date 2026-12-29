@@ -8,10 +8,17 @@
  *      to read 16 bytes there (XOM evidence).
  *   3. Resolves libSceVideoOut.sprx's map base and sceVideoOutSubmitFlip /
  *      sceVideoOutSubmitEopFlip through kernel_dynlib_* and scans the
- *      process's readable+writable VMAs for 8-byte pointers to them
- *      (GOT/import-table candidates for a data-only hook).
+ *      process's readable VMAs (small VMAs first, then larger ones within a
+ *      byte budget) for 8-byte pointers to them and to the libSceGnmDriver
+ *      flip/command-buffer functions (GOT/import-table candidates for a
+ *      data-only hook). Execute-only VMAs (no read permission) cannot be read
+ *      via mdbg_copyout and are skipped.
  *
  * Everything here is read-only; it deliberately does not patch the game.
+ * Optional /data/ps5-framegen/probe.cfg keys:
+ *   budget_mb=<1..12288>     scan budget (default 2048 MiB)
+ *   small_vma_mb=<1..256>    "small VMA" pass threshold (default 32 MiB)
+ *   scan_ro=<0|1>            also scan read-only VMAs (default 1; 0 = RW only)
  *
  * Part of ps5-framegen. Distributed under GPL-3.0-or-later.
  */
@@ -26,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <ps5/kernel.h>
@@ -34,6 +42,13 @@
 #include "log.h"
 
 #define GTA6_TID_COUNT 3
+#define PROBE_CFG_FILE "/data/ps5-framegen/probe.cfg"
+#define SCAN_BUDGET_DEFAULT_MIB 2048u
+#define SCAN_BUDGET_MAX_MIB 12288u
+#define SCAN_SMALL_VMA_DEFAULT_MIB 32u
+#define SCAN_SMALL_VMA_MAX_MIB 256u
+#define SCAN_HIT_LOG_CAP 48
+#define SCAN_PROGRESS_STEP (512ull * 1024ull * 1024ull)
 
 static const char *const g_gta6_tids[GTA6_TID_COUNT] = {
     "PPSA01547",
@@ -51,6 +66,12 @@ typedef struct app_info {
 } app_info_t;
 
 int sceKernelGetAppInfo(pid_t pid, void *info);
+
+static uint64_t probe_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static int is_gta6_tid(const char *tid) {
     int i;
@@ -90,45 +111,216 @@ typedef struct probe_target {
     int hits;
 } probe_target_t;
 
-/* Scan one RW VMA for pointers equal to any target. */
-static void scan_vma_for_ptrs(pid_t pid, uint64_t start, uint64_t end,
-                              probe_target_t *tg, int ntg,
-                              uint64_t *scanned, int *hits_total) {
+typedef struct probe_cfg {
+    uint64_t budget_bytes;
+    uint64_t small_vma_bytes;
+    int scan_ro;
+} probe_cfg_t;
+
+typedef struct probe_scan {
+    pid_t pid;
+    probe_target_t *tg;
+    int ntg;
+    int scan_ro;
+    uint64_t budget;
+    uint64_t scanned;
+    uint64_t skipped_bytes;
+    uint64_t next_progress;
+    uint64_t t0;
+    uint8_t *buf;
+    int scanned_vmas;
+    int skipped_vmas;
+    int copy_fail;
+    int hits;
+    int hit_lines;
+} probe_scan_t;
+
+static void trim_line(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' ||
+                     s[n - 1] == '\t')) {
+        s[--n] = 0;
+    }
+}
+
+static void load_probe_cfg(probe_cfg_t *cfg) {
+    FILE *f;
+    char line[128];
+
+    cfg->budget_bytes = (uint64_t)SCAN_BUDGET_DEFAULT_MIB * 1024ull * 1024ull;
+    cfg->small_vma_bytes = (uint64_t)SCAN_SMALL_VMA_DEFAULT_MIB * 1024ull * 1024ull;
+    cfg->scan_ro = 1;
+    f = fopen(PROBE_CFG_FILE, "r");
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f)) {
+        char *eq;
+        trim_line(line);
+        eq = strchr(line, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        if (strcmp(line, "budget_mb") == 0) {
+            long v = strtol(eq + 1, NULL, 10);
+            if (v >= 1 && v <= (long)SCAN_BUDGET_MAX_MIB)
+                cfg->budget_bytes = (uint64_t)v * 1024ull * 1024ull;
+        } else if (strcmp(line, "small_vma_mb") == 0) {
+            long v = strtol(eq + 1, NULL, 10);
+            if (v >= 1 && v <= (long)SCAN_SMALL_VMA_MAX_MIB)
+                cfg->small_vma_bytes = (uint64_t)v * 1024ull * 1024ull;
+        } else if (strcmp(line, "scan_ro") == 0) {
+            cfg->scan_ro = atoi(eq + 1) != 0;
+        }
+    }
+    fclose(f);
+}
+
+static void copy_vma_path(const struct kinfo_vmentry *kv, char *out, size_t out_sz) {
+    size_t i, n = sizeof(kv->kve_path);
+    if (n > out_sz - 1)
+        n = out_sz - 1;
+    for (i = 0; i < n && kv->kve_path[i]; i++)
+        out[i] = kv->kve_path[i];
+    out[i] = 0;
+}
+
+/* Scan one readable VMA range for 8-byte pointers equal to any target. */
+static void scan_vma_for_ptrs(probe_scan_t *ps, uint64_t start, uint64_t end,
+                              uint32_t prot, const char *path) {
     const size_t chunk = 1u << 20; /* 1 MiB */
-    uint8_t *buf = (uint8_t *)malloc(chunk);
     uint64_t pos = start & ~7ull;
 
-    if (!buf)
-        return;
     while (pos < end) {
         uint32_t len = (uint32_t)((end - pos) > chunk ? chunk : (end - pos));
         size_t i;
         if (len < 8)
             break;
-        if (mdbg_copyout(pid, (intptr_t)pos, buf, len) == 0) {
+        if (mdbg_copyout(ps->pid, (intptr_t)pos, ps->buf, len) == 0) {
             for (i = 0; i + 8 <= len; i += 8) {
                 uint64_t val;
                 int t;
-                memcpy(&val, buf + i, 8);
-                for (t = 0; t < ntg; t++) {
-                    if (tg[t].addr && val == tg[t].addr) {
-                        if (*hits_total < 24) {
-                            fg_logf("INFO", "probe: GOT? pid=%d addr=0x%llx value=0x%llx (%s)",
-                                    (int)pid, (unsigned long long)(pos + i),
-                                    (unsigned long long)val, tg[t].name);
+                memcpy(&val, ps->buf + i, 8);
+                for (t = 0; t < ps->ntg; t++) {
+                    if (ps->tg[t].addr && val == ps->tg[t].addr) {
+                        if (ps->hit_lines < SCAN_HIT_LOG_CAP) {
+                            fg_logf("INFO", "probe: GOT? pid=%d prot=0x%x addr=0x%llx value=0x%llx (%s)%s%s",
+                                    (int)ps->pid, (unsigned)prot,
+                                    (unsigned long long)(pos + i),
+                                    (unsigned long long)val, ps->tg[t].name,
+                                    path[0] ? " vma_path=" : "", path[0] ? path : "");
+                            ps->hit_lines++;
                         }
-                        tg[t].hits++;
-                        (*hits_total)++;
+                        ps->tg[t].hits++;
+                        ps->hits++;
                     }
                 }
             }
-            *scanned += len;
+            ps->scanned += len;
+            if (ps->scanned >= ps->next_progress) {
+                fg_logf("INFO", "probe: scan progress scanned_mib=%llu vmas=%d hits=%d elapsed_ms=%llu",
+                        (unsigned long long)(ps->scanned >> 20), ps->scanned_vmas,
+                        ps->hits,
+                        (unsigned long long)((probe_now_ns() - ps->t0) / 1000000ull));
+                ps->next_progress += SCAN_PROGRESS_STEP;
+            }
+        } else {
+            ps->copy_fail++;
+            ps->skipped_bytes += len;
         }
         if (len <= 8)
             break;
         pos += (uint64_t)(len - 8);
     }
-    free(buf);
+}
+
+/*
+ * One pass over the VMA list. pass 0 scans readable VMAs up to small_max
+ * (module/GOT-sized segments first), pass 1 scans the rest within the budget.
+ */
+static void scan_pass(probe_scan_t *ps, const uint8_t *vm_buf, size_t vm_sz,
+                      int pass, uint64_t small_max) {
+    const uint8_t *ptr = vm_buf;
+
+    while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
+        const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
+        char path[96];
+        uint64_t start, end, size, e;
+        uint32_t prot;
+        int is_small;
+
+        if (kv->kve_structsize <= 0 ||
+            ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        start = (uint64_t)kv->kve_start;
+        end = (uint64_t)kv->kve_end;
+        if (end <= start)
+            continue;
+        prot = (uint32_t)kv->kve_protection;
+        if ((prot & 1u) == 0)
+            continue; /* execute-only (XOM) or inaccessible: cannot read */
+        if (!ps->scan_ro && (prot & 3u) != 3u)
+            continue;
+        size = end - start;
+        is_small = size <= small_max;
+        if ((pass == 0) != is_small)
+            continue;
+        if (start < 0x10000ull)
+            start = 0x10000ull;
+        if (end <= start)
+            continue;
+        copy_vma_path(kv, path, sizeof(path));
+        if (ps->scanned >= ps->budget) {
+            ps->skipped_vmas++;
+            ps->skipped_bytes += end - start;
+            continue;
+        }
+        e = end;
+        if (e - start > ps->budget - ps->scanned)
+            e = start + (ps->budget - ps->scanned);
+        ps->scanned_vmas++;
+        scan_vma_for_ptrs(ps, start, e, prot, path);
+        if (e < end) {
+            ps->skipped_vmas++;
+            ps->skipped_bytes += end - e;
+        }
+    }
+}
+
+/* Log the VMA protection and first bytes of a resolved module function. */
+static void log_target_vma(pid_t pid, uint64_t addr, const char *name,
+                           const uint8_t *vm_buf, size_t vm_sz) {
+    const uint8_t *ptr = vm_buf;
+
+    while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
+        const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
+        uint64_t start, end;
+        uint32_t prot;
+
+        if (kv->kve_structsize <= 0 ||
+            ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        start = (uint64_t)kv->kve_start;
+        end = (uint64_t)kv->kve_end;
+        if (addr >= start && addr < end) {
+            uint8_t bytes[16];
+            int rc;
+            prot = (uint32_t)kv->kve_protection;
+            memset(bytes, 0, sizeof(bytes));
+            rc = mdbg_copyout(pid, (intptr_t)addr, bytes, sizeof(bytes));
+            fg_logf("INFO", "probe: code %s VMA [0x%llx..0x%llx] prot=0x%x read_rc=%d bytes=%02x%02x%02x%02x%02x%02x%02x%02x... (%s)",
+                    name, (unsigned long long)start, (unsigned long long)end, prot, rc,
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                    bytes[6], bytes[7],
+                    (prot & 1u) == 0 ? "execute-only VMA" :
+                    (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0) ?
+                    "read returns zeros" : "readable");
+            return;
+        }
+    }
+    fg_logf("WARN", "probe: code %s addr=0x%llx not inside any VMA", name,
+            (unsigned long long)addr);
 }
 
 static void probe_game_process(pid_t pid, const char *tid) {
@@ -138,10 +330,11 @@ static void probe_game_process(pid_t pid, const char *tid) {
     intptr_t ebase = 0;
     unsigned int eh = 0;
     probe_target_t tg[4];
+    probe_cfg_t cfg;
+    probe_scan_t ps;
     int ntg = 0, t;
-    uint64_t scan_budget = 512ull * 1024ull * 1024ull;
-    uint64_t scanned = 0;
-    int hits = 0;
+    uint64_t read_total_bytes = 0;
+    int read_vmas = 0, rw_vmas = 0, total_vmas = 0;
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid};
     size_t vm_sz = 0;
     uint8_t *vm_buf = NULL;
@@ -221,11 +414,11 @@ static void probe_game_process(pid_t pid, const char *tid) {
     }
 
     {
-        uint8_t *ptr = vm_buf;
+        const uint8_t *ptr = vm_buf;
         int logged_text = 0;
-        int rw_vmas = 0, total_vmas = 0;
+
         while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
-            struct kinfo_vmentry *kv = (struct kinfo_vmentry *)ptr;
+            const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
             uint32_t prot;
             uint64_t start, end;
 
@@ -239,6 +432,12 @@ static void probe_game_process(pid_t pid, const char *tid) {
             if (end <= start)
                 continue;
             prot = (uint32_t)kv->kve_protection;
+            if ((prot & 3u) == 3u)
+                rw_vmas++;
+            if (prot & 1u) {
+                read_vmas++;
+                read_total_bytes += end - start;
+            }
 
             if (ebase && !logged_text && (uint64_t)(ebase + 0x1000) >= start &&
                 (uint64_t)(ebase + 0x1000) < end) {
@@ -255,34 +454,56 @@ static void probe_game_process(pid_t pid, const char *tid) {
                         (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0) ?
                         "read returns zeros" : "readable");
             }
-
-            if ((prot & 3u) == 3u) {
-                rw_vmas++;
-                if (ntg > 0 && scanned < scan_budget) {
-                    uint64_t budget_end = start + (scan_budget - scanned);
-                    uint64_t s = start;
-                    uint64_t e = end;
-                    if (s < 0x10000ull)
-                        s = 0x10000ull;
-                    if (e > budget_end)
-                        e = budget_end;
-                    if (e > s)
-                        scan_vma_for_ptrs(pid, s, e, tg, ntg, &scanned, &hits);
-                }
-            }
         }
-        fg_logf("INFO", "probe: VMAs total=%d rw=%d scanned_bytes=%llu GOT_hits=%d (cap 512 MiB)",
-                total_vmas, rw_vmas, (unsigned long long)scanned, hits);
-        for (t = 0; t < ntg; t++)
-            fg_logf("INFO", "probe: target %s addr=0x%llx hits=%d", tg[t].name,
-                    (unsigned long long)tg[t].addr, tg[t].hits);
-        if (hits > 0)
-            fg_logf("INFO", "probe: data-only hook surface PRESENT (pointer to an import in writable memory)");
-        else if (ntg > 0)
-            fg_logf("INFO", "probe: no import pointer found in RW memory within budget (may be resolved indirectly or scan incomplete)");
+        fg_logf("INFO", "probe: VMAs total=%d rw=%d readable=%d readable_bytes=%llu",
+                total_vmas, rw_vmas, read_vmas,
+                (unsigned long long)read_total_bytes);
         if (!logged_text)
             fg_logf("WARN", "probe: could not identify eboot .text VMA");
     }
+
+    for (t = 0; t < ntg; t++) {
+        if (tg[t].addr)
+            log_target_vma(pid, tg[t].addr, tg[t].name, vm_buf, vm_sz);
+    }
+
+    load_probe_cfg(&cfg);
+    fg_logf("INFO", "probe: scan cfg budget_mib=%llu small_vma_mib=%llu scan_ro=%d",
+            (unsigned long long)(cfg.budget_bytes >> 20),
+            (unsigned long long)(cfg.small_vma_bytes >> 20), cfg.scan_ro);
+
+    memset(&ps, 0, sizeof(ps));
+    ps.pid = pid;
+    ps.tg = tg;
+    ps.ntg = ntg;
+    ps.scan_ro = cfg.scan_ro;
+    ps.budget = cfg.budget_bytes;
+    ps.next_progress = SCAN_PROGRESS_STEP;
+    ps.t0 = probe_now_ns();
+    ps.buf = (uint8_t *)malloc(1u << 20);
+    if (ps.buf && ntg > 0) {
+        scan_pass(&ps, vm_buf, vm_sz, 0, cfg.small_vma_bytes);
+        scan_pass(&ps, vm_buf, vm_sz, 1, cfg.small_vma_bytes);
+    } else if (!ps.buf) {
+        fg_logf("WARN", "probe: out of memory for scan buffer");
+    }
+    fg_logf("INFO", "probe: scan done vmas_scanned=%d scanned_bytes=%llu skipped_vmas=%d skipped_bytes=%llu copy_fail=%d hits=%d budget_bytes=%llu elapsed_ms=%llu",
+            ps.scanned_vmas, (unsigned long long)ps.scanned, ps.skipped_vmas,
+            (unsigned long long)ps.skipped_bytes, ps.copy_fail, ps.hits,
+            (unsigned long long)ps.budget,
+            (unsigned long long)((probe_now_ns() - ps.t0) / 1000000ull));
+    for (t = 0; t < ntg; t++)
+        fg_logf("INFO", "probe: target %s addr=0x%llx hits=%d", tg[t].name,
+                (unsigned long long)tg[t].addr, tg[t].hits);
+    if (ps.hits > 0)
+        fg_logf("INFO", "probe: data-only hook surface PRESENT (%d pointer(s) in readable memory)",
+                ps.hits);
+    else if (ntg > 0)
+        fg_logf("INFO", "probe: no import pointer found in scanned readable memory (scanned_bytes=%llu of readable_bytes=%llu, budget_exhausted=%s)",
+                (unsigned long long)ps.scanned,
+                (unsigned long long)read_total_bytes,
+                ps.skipped_vmas > 0 ? "yes" : "no");
+    free(ps.buf);
     free(vm_buf);
 }
 
