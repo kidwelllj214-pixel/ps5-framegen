@@ -10,7 +10,8 @@
 | Runtime on 14.42 | **Verified on hardware** (jailbroken 14.42 console, payload sent through PS5Upload → elfldr on port 9021) | v0.1.1 `probe` and `demo` payloads ran: kernel reported `fw=0x14420001` against SDK profile `0x14420000`; kernel R/W, `kernel_dynlib_*` lookups and VideoOut all worked |
 | Requires | Jailbreak with ELF loader (port 9021) and, for `probe`, kernel R/W args passed by the loader (ps5-payload-dev `elfldr` style) | v0.1.1 `probe` log on user console |
 | Exact firmware checks in our code | None: no hard-coded firmware offsets; only the SDK's firmware profile table is used | Source review |
-| v0.2.0 `probe` scan changes | Fault-tolerant readable-VMA scan with config; builds in CI, **not yet run on hardware** | Pending a console run |
+| v0.2.0 `probe` wider scan | **Ran on hardware**: 4048 readable VMAs / 2 GiB in ~7.5 s, 2 hook pointers found in read-only memory | v0.2.0 log on user console |
+| v0.3.0 `probe` hit details / exec census / RO-write self-test | Builds in CI, **not yet run on hardware** | Pending a console run |
 
 What can break at runtime:
 
@@ -29,15 +30,22 @@ Your copy: **official digital PS Store purchase** (`PPSA01547`), retail licence,
 - `libSceVideoOut` and `libSceGnmDriver` are loaded in the game process; `sceVideoOutSubmitFlip`, `sceVideoOutSubmitEopFlip`, `sceGnmSubmitCommandBuffers` and `sceGnmSubmitAndFlipCommandBuffers` resolved to non-zero addresses; `libSceAgc` is also present.
 - VMMAP: 1047 VMAs, 347 writable. The first 512 MiB of writable memory was scanned (budget cap reached); **0** pointers to the four functions were found there.
 
-Because the scan stopped at its 512 MiB RW cap, v0.2.0 replaces it with a two-pass readable-VMA scan: small VMAs (default ≤32 MiB, where GOT/data segments live) first, then larger ones, covering read-only VMAs as well, with a 2 GiB default budget (`probe.cfg` can raise it to 12 GiB) and logging of scanned/skipped bytes, copy failures and timing. Execute-only VMAs remain unreadable and are skipped.
+### Observed on your console (v0.2.0 `probe`, read-only, GTA VI running)
 
-| Question | Answer in this release (v0.2.0) |
+- Process: pid 505, title `PPSA01547`, comm `eboot.bin`; `eboot.bin` `.text` again `prot=0x4`, reads zeros → XOM.
+- All four resolved flip-function code VMAs (`sceVideoOutSubmitFlip`, `sceVideoOutSubmitEopFlip`, `sceGnmSubmitCommandBuffers`, `sceGnmSubmitAndFlipCommandBuffers`) are execute-only (`prot=0x4`) too — system module code is also XOM.
+- VMMAP: 1013 VMAs, 350 RW. Scan: 4048 readable VMAs scanned, 2 GiB budget reached in ~7.5 s, `copy_fail=0`, skipped ~3.55 GiB (budget exhausted).
+- **Result: `data-only hook surface PRESENT (2 pointer(s) in readable memory)`** — two 8-byte pointers to the tracked flip functions exist in readable memory, in read-only VMAs (`prot=0x1`). Because the pages are read-only, patching them requires a write that bypasses page protection or changing the protection first — v0.3.0 probes this (`mdbg_copyin` self-test on a read-only page) and dumps the exact hit slot/neighbours and executable VMA options.
+
+The v0.2.0 scan (replacing the v0.1.1 512 MiB RW cap) is a two-pass readable-VMA scan: small VMAs (default ≤32 MiB, where GOT/data segments live) first, then larger ones, covering read-only VMAs as well, with a 2 GiB default budget (`probe.cfg` can raise it to 12 GiB) and logging of scanned/skipped bytes, copy failures and timing. Execute-only VMAs remain unreadable and are skipped. v0.3.0 adds exact hit details (slot, VMA, neighbouring qwords), executable-VMA census (wx/rx/xo), module-base VMA logging, and a self-test of whether `mdbg_copyin` can write a read-only page.
+
+| Question | Answer in this release (v0.3.0) |
 |---|---|
 | Can the payload generate frames *inside GTA VI* today? | **No.** No hook/attach is implemented. |
 | Does the probe modify the game? | No — read-only sysctls and `mdbg_copyout`. |
-| What does the probe determine? | GTA VI process(es) and title ID, eboot `.text` VMA protection and whether reads return zeros (XOM), `libSceVideoOut`/`libSceGnmDriver` bases and target symbol addresses plus the VMA protection/bytes of those code addresses, `libSceAgc` presence, and readable-VMA pointers (GOT candidates) to `sceVideoOutSubmitFlip`, `sceVideoOutSubmitEopFlip`, `sceGnmSubmitCommandBuffers`, `sceGnmSubmitAndFlipCommandBuffers`, with scan coverage stats. |
-| What does a GOT hit mean? | A pointer to one of those functions exists in readable (possibly read-only) process memory — a candidate data-only hook slot. It does **not** mean a working hook exists yet, and a read-only slot still needs its page protection changed to patch. |
-| What does zero hits mean? | The pointer may be resolved indirectly (e.g. a local PLT stub), stored in execute-only memory, or outside the configured scan budget; the v0.2.0 log reports `scanned_bytes` vs `readable_bytes` and `budget_exhausted`. |
+| What does the probe determine? | GTA VI process(es) and title ID, eboot `.text` VMA protection and whether reads return zeros (XOM), `libSceVideoOut`/`libSceGnmDriver`/`libSceAgc` bases, target symbol addresses with their code VMA protection/bytes, readable-VMA pointers (GOT candidates) to `sceVideoOutSubmitFlip`, `sceVideoOutSubmitEopFlip`, `sceGnmSubmitCommandBuffers`, `sceGnmSubmitAndFlipCommandBuffers` with scan coverage stats, and (v0.3.0) each hit's slot, VMA, neighbouring qwords, the writable+executable VMA list, and an `mdbg_copyin` read-only-page write self-test. |
+| What does a GOT hit mean? | A pointer to one of those functions exists in readable (possibly read-only) process memory — a candidate data-only hook slot. It does **not** mean a working hook exists yet, and a read-only slot still needs its page protection changed (or a protection-bypassing write) to patch. |
+| What does zero hits mean? | The pointer may be resolved indirectly (e.g. a local PLT stub), stored in execute-only memory, or outside the configured scan budget; the v0.2.0 log reports `scanned_bytes` vs `readable_bytes` and `budget_exhausted`. On your console v0.2.0 found 2 hits. |
 | Does `demo` work with GTA VI? | It is standalone: close GTA VI first, then run `demo`; it does not overlay the game. |
 | `demo` on hardware (v0.1.1) | Log confirms 1200 frames presented in 20 s at 1080p (600 real + 600 generated, 0 holds, 60.0 fps reported) using the single-buffer fallback. The demo image was not visibly confirmed on the TV while the PS5 home screen stayed visible, so visual override of the system UI is unverified. |
 | Does `selftest` work with GTA VI? | Independent of the game; **not yet run on hardware**. |
@@ -61,10 +69,11 @@ None of steps 2–4 are claimed here.
 | Build `framegen*.elf` | Requires SDK build | — | CI run |
 | `selftest` | Expected to run | Independent of game | Not hardware-tested |
 | `probe` v0.1.1 | Ran (kernel R/W, dynlib, XOM check, 512 MiB RW scan) | Read-only on running game | Hardware-tested on user console |
-| `probe` v0.2.0 | Builds in CI | Read-only; wider readable-VMA scan | Pending hardware run |
+| `probe` v0.2.0 | Ran (readable scan, 2 GiB, 2 hook pointers in RO memory found) | Read-only on running 01.003.001 | Hardware-tested on user console |
+| `probe` v0.3.0 | Builds in CI | Read-only; hit details + exec census + RO-write self-test | Pending hardware run |
 | `demo` v0.1.1 | Ran; 1200 flips in 20 s, 60 fps logged; visual output over VSH unconfirmed | Standalone only (game closed) | Hardware-run on user console (log) |
 | In-game frame generation | — | **Not implemented** | — |
 
 ## 4. Honest statement
 
-This repository is a genuine PS5 frame-generation research project: it contains a tested CPU interpolation engine, a real VideoOut presentation path with the PS5 tiled framebuffer layout, a scheduler, and a read-only GTA VI probe that has now been run on a jailbroken 14.42 console against the retail digital GTA VI 01.003.001. It does **not** yet deliver in-game generated frames for GTA VI, and it does not claim to. The v0.2.0 probe widens the memory scan to find the data-only hook surface needed for the next step.
+This repository is a genuine PS5 frame-generation research project: it contains a tested CPU interpolation engine, a real VideoOut presentation path with the PS5 tiled framebuffer layout, a scheduler, and a read-only GTA VI probe run on a jailbroken 14.42 console against the retail digital GTA VI 01.003.001. The v0.2.0 probe found 2 pointers to the flip functions in read-only memory — a data-only hook surface is present — but no hook is implemented and no in-game frames are generated yet. v0.3.0 gathers what the hook implementation needs: exact hit slots and neighbours, writable+executable memory in the game process, and whether a read-only page can be written through the debug API.

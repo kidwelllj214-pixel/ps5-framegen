@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +49,8 @@
 #define SCAN_SMALL_VMA_DEFAULT_MIB 32u
 #define SCAN_SMALL_VMA_MAX_MIB 256u
 #define SCAN_HIT_LOG_CAP 48
+#define SCAN_HIT_RECORDS 16
+#define SCAN_WX_LOG_CAP 8
 #define SCAN_PROGRESS_STEP (512ull * 1024ull * 1024ull)
 
 static const char *const g_gta6_tids[GTA6_TID_COUNT] = {
@@ -117,6 +120,16 @@ typedef struct probe_cfg {
     int scan_ro;
 } probe_cfg_t;
 
+typedef struct probe_hit {
+    uint64_t slot;
+    uint64_t value;
+    uint64_t vma_start;
+    uint64_t vma_end;
+    uint32_t prot;
+    int target;
+    char path[64];
+} probe_hit_t;
+
 typedef struct probe_scan {
     pid_t pid;
     probe_target_t *tg;
@@ -133,6 +146,8 @@ typedef struct probe_scan {
     int copy_fail;
     int hits;
     int hit_lines;
+    int n_rec;
+    probe_hit_t rec[SCAN_HIT_RECORDS];
 } probe_scan_t;
 
 static void trim_line(char *s) {
@@ -186,6 +201,7 @@ static void copy_vma_path(const struct kinfo_vmentry *kv, char *out, size_t out_
 
 /* Scan one readable VMA range for 8-byte pointers equal to any target. */
 static void scan_vma_for_ptrs(probe_scan_t *ps, uint64_t start, uint64_t end,
+                              uint64_t vma_start, uint64_t vma_end,
                               uint32_t prot, const char *path) {
     const size_t chunk = 1u << 20; /* 1 MiB */
     uint64_t pos = start & ~7ull;
@@ -202,13 +218,24 @@ static void scan_vma_for_ptrs(probe_scan_t *ps, uint64_t start, uint64_t end,
                 memcpy(&val, ps->buf + i, 8);
                 for (t = 0; t < ps->ntg; t++) {
                     if (ps->tg[t].addr && val == ps->tg[t].addr) {
+                        uint64_t slot = pos + i;
                         if (ps->hit_lines < SCAN_HIT_LOG_CAP) {
-                            fg_logf("INFO", "probe: GOT? pid=%d prot=0x%x addr=0x%llx value=0x%llx (%s)%s%s",
+                            fg_logf("INFO", "probe: GOT? pid=%d prot=0x%x addr=0x%llx value=0x%llx (%s)",
                                     (int)ps->pid, (unsigned)prot,
-                                    (unsigned long long)(pos + i),
-                                    (unsigned long long)val, ps->tg[t].name,
-                                    path[0] ? " vma_path=" : "", path[0] ? path : "");
+                                    (unsigned long long)slot,
+                                    (unsigned long long)val, ps->tg[t].name);
                             ps->hit_lines++;
+                        }
+                        if (ps->n_rec < SCAN_HIT_RECORDS) {
+                            probe_hit_t *r = &ps->rec[ps->n_rec++];
+                            memset(r, 0, sizeof(*r));
+                            r->slot = slot;
+                            r->value = val;
+                            r->vma_start = vma_start;
+                            r->vma_end = vma_end;
+                            r->prot = prot;
+                            r->target = t;
+                            snprintf(r->path, sizeof(r->path), "%s", path);
                         }
                         ps->tg[t].hits++;
                         ps->hits++;
@@ -279,7 +306,8 @@ static void scan_pass(probe_scan_t *ps, const uint8_t *vm_buf, size_t vm_sz,
         if (e - start > ps->budget - ps->scanned)
             e = start + (ps->budget - ps->scanned);
         ps->scanned_vmas++;
-        scan_vma_for_ptrs(ps, start, e, prot, path);
+        scan_vma_for_ptrs(ps, start, e, (uint64_t)kv->kve_start,
+                          (uint64_t)kv->kve_end, prot, path);
         if (e < end) {
             ps->skipped_vmas++;
             ps->skipped_bytes += end - e;
@@ -323,9 +351,60 @@ static void log_target_vma(pid_t pid, uint64_t addr, const char *name,
             (unsigned long long)addr);
 }
 
+/* Log the VMA holding a module map base. */
+static void log_module_base_vma(uint64_t base, const char *mod,
+                                const uint8_t *vm_buf, size_t vm_sz) {
+    const uint8_t *ptr = vm_buf;
+
+    while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
+        const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
+        uint64_t start, end;
+
+        if (kv->kve_structsize <= 0 ||
+            ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        start = (uint64_t)kv->kve_start;
+        end = (uint64_t)kv->kve_end;
+        if (base >= start && base < end) {
+            char path[96];
+            copy_vma_path(kv, path, sizeof(path));
+            fg_logf("INFO", "probe: module %s base=0x%llx VMA [0x%llx..0x%llx] prot=0x%x path=%s",
+                    mod, (unsigned long long)base, (unsigned long long)start,
+                    (unsigned long long)end, (unsigned)kv->kve_protection, path);
+            return;
+        }
+    }
+}
+
+/* Test whether mdbg_copyin can write our own read-only page (self-test only). */
+static void test_mdbg_ro_write(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t sz = ps > 0 ? (size_t)ps : 4096u;
+    uint8_t *p = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t marker = 0x1122334455667788ull;
+    uint64_t replacement = 0xdeadbeefcafef00dull;
+    uint64_t after = 0;
+    int rc;
+
+    if (p == MAP_FAILED) {
+        fg_logf("WARN", "probe: mdbg RO self-test mmap failed (errno=%d)", errno);
+        return;
+    }
+    memcpy(p, &marker, sizeof(marker));
+    (void)mprotect(p, sz, PROT_READ);
+    rc = mdbg_copyin(getpid(), (intptr_t)p, &replacement, sizeof(replacement));
+    memcpy(&after, p, sizeof(after));
+    fg_logf("INFO", "probe: mdbg_copyin RO self-test rc=%d before=0x%llx after=0x%llx (%s)",
+            rc, (unsigned long long)marker, (unsigned long long)after,
+            rc == 0 && after == replacement ? "RO page writable" : "RO page not writable");
+    munmap(p, sz);
+}
+
 static void probe_game_process(pid_t pid, const char *tid) {
     unsigned int vh = 0, gh = 0;
-    intptr_t vbase = 0, gbase = 0;
+    intptr_t vbase = 0, gbase = 0, agcbase = 0;
     intptr_t submit = 0, eop = 0, gsub = 0, gflip = 0;
     intptr_t ebase = 0;
     unsigned int eh = 0;
@@ -375,8 +454,8 @@ static void probe_game_process(pid_t pid, const char *tid) {
     }
 
     if (kernel_dynlib_handle(pid, "libSceAgc.sprx", &vh) == 0) {
-        vbase = kernel_dynlib_mapbase_addr(pid, vh);
-        fg_logf("INFO", "probe: libSceAgc base=0x%llx", (unsigned long long)vbase);
+        agcbase = kernel_dynlib_mapbase_addr(pid, vh);
+        fg_logf("INFO", "probe: libSceAgc base=0x%llx", (unsigned long long)agcbase);
     }
     if (kernel_dynlib_handle(pid, "libSceGnmDriver.sprx", &gh) == 0) {
         gbase = kernel_dynlib_mapbase_addr(pid, gh);
@@ -416,6 +495,8 @@ static void probe_game_process(pid_t pid, const char *tid) {
     {
         const uint8_t *ptr = vm_buf;
         int logged_text = 0;
+        int wx_vmas = 0, rx_vmas = 0, xo_vmas = 0, wx_logged = 0;
+        uint64_t wx_bytes = 0, rx_bytes = 0, xo_bytes = 0;
 
         while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
             const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
@@ -438,6 +519,26 @@ static void probe_game_process(pid_t pid, const char *tid) {
                 read_vmas++;
                 read_total_bytes += end - start;
             }
+            if (prot & 4u) {
+                if (prot & 2u) {
+                    wx_vmas++;
+                    wx_bytes += end - start;
+                    if (wx_logged < SCAN_WX_LOG_CAP) {
+                        char path[96];
+                        copy_vma_path(kv, path, sizeof(path));
+                        fg_logf("INFO", "probe: WX VMA [0x%llx..0x%llx] prot=0x%x path=%s",
+                                (unsigned long long)start, (unsigned long long)end,
+                                (unsigned)prot, path);
+                        wx_logged++;
+                    }
+                } else if (prot & 1u) {
+                    rx_vmas++;
+                    rx_bytes += end - start;
+                } else {
+                    xo_vmas++;
+                    xo_bytes += end - start;
+                }
+            }
 
             if (ebase && !logged_text && (uint64_t)(ebase + 0x1000) >= start &&
                 (uint64_t)(ebase + 0x1000) < end) {
@@ -458,9 +559,20 @@ static void probe_game_process(pid_t pid, const char *tid) {
         fg_logf("INFO", "probe: VMAs total=%d rw=%d readable=%d readable_bytes=%llu",
                 total_vmas, rw_vmas, read_vmas,
                 (unsigned long long)read_total_bytes);
+        fg_logf("INFO", "probe: exec VMAs wx=%d wx_bytes=%llu rx=%d rx_bytes=%llu xo=%d xo_bytes=%llu",
+                wx_vmas, (unsigned long long)wx_bytes, rx_vmas,
+                (unsigned long long)rx_bytes, xo_vmas,
+                (unsigned long long)xo_bytes);
         if (!logged_text)
             fg_logf("WARN", "probe: could not identify eboot .text VMA");
     }
+
+    if (vbase)
+        log_module_base_vma((uint64_t)vbase, "libSceVideoOut", vm_buf, vm_sz);
+    if (agcbase)
+        log_module_base_vma((uint64_t)agcbase, "libSceAgc", vm_buf, vm_sz);
+    if (gbase)
+        log_module_base_vma((uint64_t)gbase, "libSceGnmDriver", vm_buf, vm_sz);
 
     for (t = 0; t < ntg; t++) {
         if (tg[t].addr)
@@ -495,6 +607,21 @@ static void probe_game_process(pid_t pid, const char *tid) {
     for (t = 0; t < ntg; t++)
         fg_logf("INFO", "probe: target %s addr=0x%llx hits=%d", tg[t].name,
                 (unsigned long long)tg[t].addr, tg[t].hits);
+    for (t = 0; t < ps.n_rec; t++) {
+        const probe_hit_t *r = &ps.rec[t];
+        fg_logf("INFO", "probe: hit[%d] target=%s slot=0x%llx value=0x%llx vma=[0x%llx..0x%llx] prot=0x%x path=%s",
+                t, tg[r->target].name, (unsigned long long)r->slot,
+                (unsigned long long)r->value, (unsigned long long)r->vma_start,
+                (unsigned long long)r->vma_end, (unsigned)r->prot, r->path);
+        if (r->slot >= 16) {
+            uint64_t q[5];
+            if (mdbg_copyout(pid, (intptr_t)(r->slot - 16), q, sizeof(q)) == 0)
+                fg_logf("INFO", "probe: hit[%d] around=%016llx %016llx [%016llx] %016llx %016llx",
+                        t, (unsigned long long)q[0], (unsigned long long)q[1],
+                        (unsigned long long)q[2], (unsigned long long)q[3],
+                        (unsigned long long)q[4]);
+        }
+    }
     if (ps.hits > 0)
         fg_logf("INFO", "probe: data-only hook surface PRESENT (%d pointer(s) in readable memory)",
                 ps.hits);
@@ -516,6 +643,7 @@ int fg_probe_run(void) {
 
     fg_logf("INFO", "probe: read-only GTA VI inspection starting");
     log_fw();
+    test_mdbg_ro_write();
     if (!kernel_get_proc(getpid()))
         fg_logf("WARN", "probe: kernel R/W not available in this payload context");
 
