@@ -25,6 +25,7 @@
 #include "sysprobe.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,10 +41,12 @@
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
+#include "framegen.h"
 #include "log.h"
 
 #define GTA6_TID_COUNT 3
 #define PROBE_CFG_FILE "/data/ps5-framegen/probe.cfg"
+#define PROBE_SUMMARY_FILE "/data/ps5-framegen/summary.txt"
 #define SCAN_BUDGET_DEFAULT_MIB 2048u
 #define SCAN_BUDGET_MAX_MIB 12288u
 #define SCAN_SMALL_VMA_DEFAULT_MIB 32u
@@ -58,6 +61,20 @@ static const char *const g_gta6_tids[GTA6_TID_COUNT] = {
     "PPSA38500",
     "PPSA29660"
 };
+
+static FILE *g_summary;
+
+static void summaryf(const char *fmt, ...) {
+    va_list ap;
+
+    if (!g_summary)
+        return;
+    va_start(ap, fmt);
+    vfprintf(g_summary, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_summary);
+    fflush(g_summary);
+}
 
 typedef struct app_info {
     uint32_t app_id;
@@ -377,28 +394,53 @@ static void log_module_base_vma(uint64_t base, const char *mod,
     }
 }
 
-/* Test whether mdbg_copyin can write our own read-only page (self-test only). */
+/* Test write paths on our own pages (read-only page self-test only). */
 static void test_mdbg_ro_write(void) {
     long ps = sysconf(_SC_PAGESIZE);
     size_t sz = ps > 0 ? (size_t)ps : 4096u;
     uint8_t *p = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint64_t marker = 0x1122334455667788ull;
-    uint64_t replacement = 0xdeadbeefcafef00dull;
-    uint64_t after = 0;
-    int rc;
+    uint64_t repl_rw = 0x1111111122222222ull;
+    uint64_t repl_ro = 0x3333333344444444ull;
+    uint64_t repl_mp = 0x5555555566666666ull;
+    uint64_t after_rw = 0, after_ro = 0, after_mp = 0;
+    int rc_rw, rc_ro, rc_mp, rc_wr, rc_restore, mp_before;
+    int ok_rw, ok_ro, ok_mp;
 
     if (p == MAP_FAILED) {
-        fg_logf("WARN", "probe: mdbg RO self-test mmap failed (errno=%d)", errno);
+        fg_logf("WARN", "probe: RO write test mmap failed (errno=%d)", errno);
+        summaryf("ro_write mmap_failed");
         return;
     }
+
+    /* path 1: plain writable page via mdbg_copyin */
+    memcpy(p, &marker, sizeof(marker));
+    rc_rw = mdbg_copyin(getpid(), &repl_rw, (intptr_t)p, sizeof(repl_rw));
+    memcpy(&after_rw, p, sizeof(after_rw));
+    ok_rw = (rc_rw == 0 && after_rw == repl_rw);
+
+    /* path 2: read-only page via mdbg_copyin */
     memcpy(p, &marker, sizeof(marker));
     (void)mprotect(p, sz, PROT_READ);
-    rc = mdbg_copyin(getpid(), &replacement, (intptr_t)p, sizeof(replacement));
-    memcpy(&after, p, sizeof(after));
-    fg_logf("INFO", "probe: mdbg_copyin RO self-test rc=%d before=0x%llx after=0x%llx (%s)",
-            rc, (unsigned long long)marker, (unsigned long long)after,
-            rc == 0 && after == replacement ? "RO page writable" : "RO page not writable");
+    rc_ro = mdbg_copyin(getpid(), &repl_ro, (intptr_t)p, sizeof(repl_ro));
+    memcpy(&after_ro, p, sizeof(after_ro));
+    ok_ro = (rc_ro == 0 && after_ro == repl_ro);
+
+    /* path 3: kernel_mprotect to RW, mdbg_copyin, then restore RO */
+    mp_before = kernel_get_vmem_protection(getpid(), (intptr_t)p, sz);
+    rc_mp = kernel_mprotect(getpid(), (intptr_t)p, sz, 3);
+    rc_wr = mdbg_copyin(getpid(), &repl_mp, (intptr_t)p, sizeof(repl_mp));
+    memcpy(&after_mp, p, sizeof(after_mp));
+    ok_mp = (rc_mp == 0 && rc_wr == 0 && after_mp == repl_mp);
+    rc_restore = kernel_mprotect(getpid(), (intptr_t)p, sz, 1);
+
+    fg_logf("INFO", "probe: RO write test rw_page=%s ro_page=%s mprotect_write=%s (mp_before=0x%x mp_rc=%d wr_rc=%d restore_rc=%d)",
+            ok_rw ? "works" : "blocked", ok_ro ? "works" : "blocked",
+            ok_mp ? "works" : "blocked", mp_before, rc_mp, rc_wr, rc_restore);
+    summaryf("ro_write rw=%s ro=%s mprotect=%s mp_before=0x%x mp_rc=%d wr_rc=%d restore_rc=%d",
+             ok_rw ? "works" : "blocked", ok_ro ? "works" : "blocked",
+             ok_mp ? "works" : "blocked", mp_before, rc_mp, rc_wr, rc_restore);
     munmap(p, sz);
 }
 
@@ -420,6 +462,7 @@ static void probe_game_process(pid_t pid, const char *tid) {
 
     memset(tg, 0, sizeof(tg));
     fg_logf("INFO", "probe: GTA VI candidate pid=%d title=%s", (int)pid, tid);
+    summaryf("pid=%d tid=%s", (int)pid, tid);
     log_fw();
     if (!kernel_get_proc(pid))
         fg_logf("WARN", "probe: kernel_get_proc failed (kernel R/W unavailable?)");
@@ -476,6 +519,14 @@ static void probe_game_process(pid_t pid, const char *tid) {
         }
     }
 
+    summaryf("VideoOut base=0x%llx submit=0x%llx eop=0x%llx",
+             (unsigned long long)vbase, (unsigned long long)submit,
+             (unsigned long long)eop);
+    summaryf("Agc base=0x%llx", (unsigned long long)agcbase);
+    summaryf("GnmDriver base=0x%llx gsub=0x%llx gflip=0x%llx",
+             (unsigned long long)gbase, (unsigned long long)gsub,
+             (unsigned long long)gflip);
+
     if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0) {
         fg_logf("WARN", "probe: KERN_PROC_VMMAP size query failed (errno=%d)", errno);
         return;
@@ -529,6 +580,9 @@ static void probe_game_process(pid_t pid, const char *tid) {
                         fg_logf("INFO", "probe: WX VMA [0x%llx..0x%llx] prot=0x%x path=%s",
                                 (unsigned long long)start, (unsigned long long)end,
                                 (unsigned)prot, path);
+                        summaryf("wx[%d] 0x%llx-0x%llx prot=0x%x", wx_logged,
+                                 (unsigned long long)start, (unsigned long long)end,
+                                 (unsigned)prot);
                         wx_logged++;
                     }
                 } else if (prot & 1u) {
@@ -554,6 +608,8 @@ static void probe_game_process(pid_t pid, const char *tid) {
                         (prot & 1u) == 0 ? "execute-only VMA" :
                         (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0) ?
                         "read returns zeros" : "readable");
+                summaryf("eboot.text prot=0x%x read_rc=%d xom=%s", prot, rc,
+                         (prot & 1u) == 0 ? "yes" : "no");
             }
         }
         fg_logf("INFO", "probe: VMAs total=%d rw=%d readable=%d readable_bytes=%llu",
@@ -563,6 +619,11 @@ static void probe_game_process(pid_t pid, const char *tid) {
                 wx_vmas, (unsigned long long)wx_bytes, rx_vmas,
                 (unsigned long long)rx_bytes, xo_vmas,
                 (unsigned long long)xo_bytes);
+        summaryf("vmas total=%d rw=%d readable=%d readable_bytes=%llu", total_vmas, rw_vmas,
+                 read_vmas, (unsigned long long)read_total_bytes);
+        summaryf("exec wx=%d wx_bytes=%llu rx=%d rx_bytes=%llu xo=%d xo_bytes=%llu", wx_vmas,
+                 (unsigned long long)wx_bytes, rx_vmas, (unsigned long long)rx_bytes,
+                 xo_vmas, (unsigned long long)xo_bytes);
         if (!logged_text)
             fg_logf("WARN", "probe: could not identify eboot .text VMA");
     }
@@ -604,32 +665,55 @@ static void probe_game_process(pid_t pid, const char *tid) {
             (unsigned long long)ps.skipped_bytes, ps.copy_fail, ps.hits,
             (unsigned long long)ps.budget,
             (unsigned long long)((probe_now_ns() - ps.t0) / 1000000ull));
-    for (t = 0; t < ntg; t++)
+    summaryf("scan vmas=%d scanned=%llu skipped=%d skipped_bytes=%llu copy_fail=%d hits=%d elapsed_ms=%llu budget=%llu",
+             ps.scanned_vmas, (unsigned long long)ps.scanned, ps.skipped_vmas,
+             (unsigned long long)ps.skipped_bytes, ps.copy_fail, ps.hits,
+             (unsigned long long)((probe_now_ns() - ps.t0) / 1000000ull),
+             (unsigned long long)ps.budget);
+    for (t = 0; t < ntg; t++) {
         fg_logf("INFO", "probe: target %s addr=0x%llx hits=%d", tg[t].name,
                 (unsigned long long)tg[t].addr, tg[t].hits);
+        summaryf("target %s addr=0x%llx hits=%d", tg[t].name,
+                 (unsigned long long)tg[t].addr, tg[t].hits);
+    }
     for (t = 0; t < ps.n_rec; t++) {
         const probe_hit_t *r = &ps.rec[t];
         fg_logf("INFO", "probe: hit[%d] target=%s slot=0x%llx value=0x%llx vma=[0x%llx..0x%llx] prot=0x%x path=%s",
                 t, tg[r->target].name, (unsigned long long)r->slot,
                 (unsigned long long)r->value, (unsigned long long)r->vma_start,
                 (unsigned long long)r->vma_end, (unsigned)r->prot, r->path);
+        summaryf("hit[%d] %s slot=0x%llx value=0x%llx vma=0x%llx-0x%llx prot=0x%x",
+                 t, tg[r->target].name, (unsigned long long)r->slot,
+                 (unsigned long long)r->value, (unsigned long long)r->vma_start,
+                 (unsigned long long)r->vma_end, (unsigned)r->prot);
         if (r->slot >= 16) {
             uint64_t q[5];
-            if (mdbg_copyout(pid, (intptr_t)(r->slot - 16), q, sizeof(q)) == 0)
+            if (mdbg_copyout(pid, (intptr_t)(r->slot - 16), q, sizeof(q)) == 0) {
                 fg_logf("INFO", "probe: hit[%d] around=%016llx %016llx [%016llx] %016llx %016llx",
                         t, (unsigned long long)q[0], (unsigned long long)q[1],
                         (unsigned long long)q[2], (unsigned long long)q[3],
                         (unsigned long long)q[4]);
+                summaryf("around[%d] %016llx %016llx [%016llx] %016llx %016llx", t,
+                         (unsigned long long)q[0], (unsigned long long)q[1],
+                         (unsigned long long)q[2], (unsigned long long)q[3],
+                         (unsigned long long)q[4]);
+            }
         }
     }
-    if (ps.hits > 0)
+    if (ps.hits > 0) {
         fg_logf("INFO", "probe: data-only hook surface PRESENT (%d pointer(s) in readable memory)",
                 ps.hits);
-    else if (ntg > 0)
+        summaryf("verdict=PRESENT hits=%d", ps.hits);
+    } else if (ntg > 0) {
         fg_logf("INFO", "probe: no import pointer found in scanned readable memory (scanned_bytes=%llu of readable_bytes=%llu, budget_exhausted=%s)",
                 (unsigned long long)ps.scanned,
                 (unsigned long long)read_total_bytes,
                 ps.skipped_vmas > 0 ? "yes" : "no");
+        summaryf("verdict=NONE scanned=%llu readable=%llu budget_exhausted=%s",
+                 (unsigned long long)ps.scanned,
+                 (unsigned long long)read_total_bytes,
+                 ps.skipped_vmas > 0 ? "yes" : "no");
+    }
     free(ps.buf);
     free(vm_buf);
 }
@@ -643,6 +727,9 @@ int fg_probe_run(void) {
 
     fg_logf("INFO", "probe: read-only GTA VI inspection starting");
     log_fw();
+    g_summary = fopen(PROBE_SUMMARY_FILE, "w");
+    summaryf("ps5-framegen v%s probe summary", FG_VERSION);
+    summaryf("fw=0x%08x", kernel_get_fw_version());
     test_mdbg_ro_write();
     if (!kernel_get_proc(getpid()))
         fg_logf("WARN", "probe: kernel R/W not available in this payload context");
@@ -693,5 +780,10 @@ int fg_probe_run(void) {
         fg_logf("INFO", "probe: no GTA VI process (PPSA01547/38500/29660) found; start GTA VI and rerun probe");
     else
         fg_logf("INFO", "probe: done, GTA VI processes=%d", found);
+    summaryf("done found=%d", found);
+    if (g_summary) {
+        fclose(g_summary);
+        g_summary = NULL;
+    }
     return 0;
 }

@@ -59,7 +59,7 @@ Fetch the log with FTP or `cat /data/ps5-framegen/framegen.log` via a shell payl
 ### `selftest` — what to look for
 
 ```
-INFO ps5-framegen v0.3.0 starting (mode=selftest, ...)
+INFO ps5-framegen v0.4.0 starting (mode=selftest, ...)
 INFO kernel args: fw=0x14420000
 INFO selftest: blend  MSE=...
 INFO selftest: motion MSE=... moving_blocks=.../...
@@ -78,7 +78,7 @@ Run while GTA VI is at the title screen or in-game, ideally in story mode:
 ```
 INFO probe: read-only GTA VI inspection starting
 INFO SDK firmware profile: 0x14420000 (14.42)
-INFO probe: mdbg_copyin RO self-test rc=0 before=... after=... (RO page writable)
+INFO probe: RO write test rw_page=works ro_page=blocked mprotect_write=works (mp_before=0x1 mp_rc=0 wr_rc=0 restore_rc=0)
 INFO probe: eboot pid=... tid=PPSA01547 comm=eboot.bin
 INFO probe: GTA VI candidate pid=... title=PPSA01547
 INFO probe: eboot.bin handle=... mapbase=0x...
@@ -117,12 +117,14 @@ Interpretation:
 - `SubmitFlip=0` (or `SubmitCommandBuffers=0`) means symbol resolution failed for that module (module not loaded in that process or lookup failed).
 - `probe: code <name> VMA [...] prot=...` shows whether the resolved system function itself lives in readable or execute-only memory — useful for deciding where a hook can go.
 - `probe: module <name> base=... VMA ...` shows the protection/path of the module's mapped base segment; `probe: exec VMAs wx/rx/xo` counts writable+executable, read+executable and execute-only VMAs (WX candidates for hosting hook code).
-- `probe: mdbg_copyin RO self-test ...` tests on our own process whether the debug write API can modify a read-only page (`RO page writable`/`RO page not writable`).
+- `probe: RO write test ...` tests three write paths on our own page: `rw_page` (plain writable page via `mdbg_copyin`), `ro_page` (read-only page via `mdbg_copyin`) and `mprotect_write` (`kernel_mprotect` to RW → `mdbg_copyin` → restore RO). `works`/`blocked` per path tells us how the read-only GOT slot can be patched.
+- v0.4.0 also writes `/data/ps5-framegen/summary.txt` — a short version of the key results (pid/tid, hit slots/values/VMAs, targets, scan stats, exec census, write test) that is easier to photograph than the full log.
 - `GOT?` lines (up to 48 logged) list candidate addresses in readable memory with the VMA protection; v0.3.0 also logs each hit's `slot`, containing `vma`, `path`, and the two qwords on each side (`hit[i] around=...`).
 - `scanned_bytes` vs `readable_bytes` and `budget_exhausted` tell you whether the scan covered all readable memory or stopped at the budget (`probe.cfg`).
 - These are findings for the next development step, not an active hook.
 - v0.1.1 on the user's console reported: 1047 VMAs, 347 RW, 512 MiB scanned (cap reached), `GOT_hits=0`.
 - v0.2.0 on the user's console reported: 1013 VMAs, 350 RW, 4048 VMAs / 2 GiB scanned in ~7.5 s (budget exhausted, `copy_fail=0`), all four flip-function code VMAs execute-only (`prot=0x4`), **2 hits in read-only memory (`prot=0x1`)**, `data-only hook surface PRESENT`.
+- v0.3.0 on the user's console reported: hits were 1× `sceVideoOutSubmitFlip` and 1× `sceGnmSubmitAndFlipCommandBuffers` (both `prot=0x1`); 13 writable+executable VMAs exist; plain `mdbg_copyin` reported rc=0 but did not modify a read-only page.
 - If kernel R/W is unavailable, the log warns and no process details appear. In that case `selftest` still works.
 
 ### `demo` — verifying frames are actually generated

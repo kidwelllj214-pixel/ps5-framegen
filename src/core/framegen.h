@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FG_VERSION "0.3.0"
+#define FG_VERSION "0.4.0"
 
 typedef struct fg_frame {
     uint32_t *pixels;   /* packed 0xAABBGGRR (little-endian RGBA bytes) */
