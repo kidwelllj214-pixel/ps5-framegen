@@ -117,6 +117,7 @@ If `out_fps` is far below 60 or `hold` dominates, the CPU/VideoOut cannot keep u
 | `probe` says "no GTA VI process" | Game not running or different title ID | Start GTA VI; check the logged `tid=` lines and report them |
 | `probe` kernel R/W unavailable | Loader did not pass rwpair/rwpipe | Use a standard ps5-payload-dev elfldr-compatible loader on your 14.42 jailbreak |
 | `demo` VideoOut open fails | VideoOut busy (game or another payload owns it) | Close the game and other VideoOut payloads; reboot if needed |
+| `AllocateMainDirectMemory ... failed rc=0x80020023` | 0x80020023 is EAGAIN (direct-memory pool refused the request). v0.1.1 requests only what 1080p needs (18,087,936 bytes instead of 64 MiB) and falls back to a single 9,043,968-byte buffer if the 2-buffer request is refused | Use the latest build; send the new log if it still fails |
 | `demo` runs but image is wrong/garbled | Tile layout or buffer slot mismatch | Note firmware/display settings and report; tilemap test passes on host, so this would be a hardware-layout issue to fix |
 | Console crash/hang | Experimental payload; kernel access or VideoOut sequence risk | Reboot into jailbreak, reduce to `selftest`, restore from backup if needed — test on a spare profile/save backup |
 

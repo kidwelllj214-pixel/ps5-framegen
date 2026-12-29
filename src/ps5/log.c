@@ -30,7 +30,7 @@ void fg_log_open(const char *mode) {
     g_log = fopen(LOG_FILE, "w");
     if (!g_log)
         g_log = fopen("/tmp/framegen.log", "w");
-    fg_logf("INFO", "ps5-framegen v0.1.0 starting (mode=%s, pid=%d, log=%s)",
+    fg_logf("INFO", "ps5-framegen v0.1.1 starting (mode=%s, pid=%d, log=%s)",
             mode ? mode : "?", (int)getpid(),
             g_log ? "file" : "klog-only");
 }

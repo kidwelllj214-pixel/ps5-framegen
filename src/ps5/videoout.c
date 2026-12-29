@@ -67,6 +67,7 @@ static fg_vout_buf_t g_vbuf[2];
 static fg_vout_attr_t g_attr;
 static fg_tilemap_t g_tmap;
 static int g_tmap_ready;
+static int g_single_buffer;
 static uint32_t g_width, g_height;
 static uint64_t g_last_err_log_ms;
 static int g_err_logged;
@@ -76,6 +77,7 @@ uint32_t fg_video_height(void) { return g_height; }
 
 int fg_video_open(uint32_t width, uint32_t height) {
     int rc;
+    size_t need, slot;
 
     if (width == 0 || height == 0 || (width & 3u) != 0)
         return -1;
@@ -86,65 +88,80 @@ int fg_video_open(uint32_t width, uint32_t height) {
     g_tmap_ready = 1;
     g_width = width;
     g_height = height;
-    g_memsize = 0x4000000u; /* 64 MiB direct memory, two 32 MiB slots */
 
-    if (fg_tilemap_buffer_bytes(width, height) > g_memsize / 2u) {
-        fg_logf("ERROR", "tiled frame (%zu bytes) exceeds 32 MiB slot",
-                fg_tilemap_buffer_bytes(width, height));
-        return -1;
-    }
+    /* Two tiled buffers, rounded up to the 128 KiB direct-memory granularity. */
+    need = fg_tilemap_buffer_bytes(width, height);
+    slot = ((need + 0x20000u - 1u) & ~(size_t)0x1ffffu) + 0x20000u;
+    g_memsize = slot * 2u;
 
     sceSystemServiceHideSplashScreen();
 
     g_handle = sceVideoOutOpen(0xff, 0, 0, NULL);
     if (g_handle < 0) {
-        fg_logf("ERROR", "sceVideoOutOpen failed (handle=%d errno=%d)", g_handle, errno);
-        return -1;
+        fg_logf("ERROR", "sceVideoOutOpen failed (handle=%d rc=0x%08x errno=%d)",
+                g_handle, (unsigned)g_handle, errno);
+        goto fail;
     }
 
+    g_single_buffer = 0;
     rc = sceKernelAllocateMainDirectMemory(g_memsize, 0x20000, 3, &g_paddr);
     if (rc != 0) {
-        fg_logf("ERROR", "AllocateMainDirectMemory failed rc=%d errno=%d", rc, errno);
-        return -1;
+        fg_logf("WARN", "AllocateMainDirectMemory(%zu bytes, 2 buffers) failed rc=0x%08x errno=%d; retrying 1 buffer (%zu bytes)",
+                g_memsize, (unsigned)rc, errno, slot);
+        g_paddr = 0;
+        g_single_buffer = 1;
+        g_memsize = slot;
+        rc = sceKernelAllocateMainDirectMemory(g_memsize, 0x20000, 3, &g_paddr);
+    }
+    if (rc != 0) {
+        fg_logf("ERROR", "AllocateMainDirectMemory failed rc=0x%08x errno=%d",
+                (unsigned)rc, errno);
+        goto fail;
     }
     rc = sceKernelMapDirectMemory(&g_vaddr, g_memsize, 0x33, 0, g_paddr, 0x20000);
     if (rc != 0 || !g_vaddr) {
-        fg_logf("ERROR", "MapDirectMemory failed rc=%d errno=%d", rc, errno);
-        return -1;
+        fg_logf("ERROR", "MapDirectMemory failed rc=0x%08x errno=%d", (unsigned)rc, errno);
+        goto fail;
     }
     memset(g_vbuf, 0, sizeof(g_vbuf));
     g_vbuf[0].data = g_vaddr;
-    g_vbuf[1].data = (uint8_t *)g_vaddr + (g_memsize / 2u);
+    g_vbuf[1].data = g_single_buffer ? g_vaddr : (uint8_t *)g_vaddr + (g_memsize / 2u);
 
     rc = sceKernelCreateEqueue(&g_equeue, "framegen flip queue");
     if (rc != 0) {
-        fg_logf("ERROR", "CreateEqueue failed rc=%d errno=%d", rc, errno);
-        return -1;
+        fg_logf("ERROR", "CreateEqueue failed rc=0x%08x errno=%d", (unsigned)rc, errno);
+        goto fail;
     }
     g_equeue_created = 1;
 
     rc = sceVideoOutAddFlipEvent(g_equeue, g_handle, NULL);
     if (rc != 0) {
-        fg_logf("ERROR", "VideoOutAddFlipEvent failed rc=%d errno=%d", rc, errno);
-        return -1;
+        fg_logf("ERROR", "VideoOutAddFlipEvent failed rc=0x%08x errno=%d", (unsigned)rc, errno);
+        goto fail;
     }
     rc = sceVideoOutSetFlipRate(g_handle, 0);
     if (rc != 0) {
-        fg_logf("WARN", "VideoOutSetFlipRate(0) rc=%d errno=%d", rc, errno);
+        fg_logf("WARN", "VideoOutSetFlipRate(0) rc=0x%08x errno=%d", (unsigned)rc, errno);
     }
 
     memset(&g_attr, 0, sizeof(g_attr));
     sceVideoOutSetBufferAttribute2(&g_attr, 0x8000000022000000ULL, 0,
                                    width, height, 0, 0, 0);
-    rc = sceVideoOutRegisterBuffers2(g_handle, 0, 0, g_vbuf, 2, &g_attr, 0, NULL);
+    rc = sceVideoOutRegisterBuffers2(g_handle, 0, 0, g_vbuf,
+                                     g_single_buffer ? 1 : 2, &g_attr, 0, NULL);
     if (rc != 0) {
-        fg_logf("ERROR", "VideoOutRegisterBuffers2 failed rc=%d errno=%d", rc, errno);
-        return -1;
+        fg_logf("ERROR", "VideoOutRegisterBuffers2 failed rc=0x%08x errno=%d", (unsigned)rc, errno);
+        goto fail;
     }
 
-    fg_logf("INFO", "VideoOut opened: %ux%u handle=%d direct=%zu MiB", width, height,
-            g_handle, (size_t)(g_memsize / (1024u * 1024u)));
+    fg_logf("INFO", "VideoOut opened: %ux%u handle=%d direct=%zu bytes (slot=%zu, buffers=%d)",
+            width, height, g_handle, g_memsize, g_memsize / (g_single_buffer ? 1u : 2u),
+            g_single_buffer ? 1 : 2);
     return 0;
+
+fail:
+    fg_video_close();
+    return -1;
 }
 
 int fg_video_present(const uint32_t *linear, uint32_t width, uint32_t stride,
@@ -157,6 +174,8 @@ int fg_video_present(const uint32_t *linear, uint32_t width, uint32_t stride,
         return -1;
     if (width != g_width)
         return -1;
+    if (g_single_buffer)
+        slot = 0;
 
     fg_tilemap_blit(&g_tmap, linear, stride, (uint32_t *)g_vbuf[slot].data);
 
@@ -186,6 +205,7 @@ void fg_video_close(void) {
         g_paddr = 0;
     }
     g_vaddr = NULL;
+    g_single_buffer = 0;
     if (g_tmap_ready) {
         fg_tilemap_free(&g_tmap);
         g_tmap_ready = 0;
