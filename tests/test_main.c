@@ -272,11 +272,56 @@ static void bench_size(uint32_t w, uint32_t h) {
     free(pb); free(cb); free(ob);
 }
 
+static void simulate_pacing(const char *name, int src_fps, int disp_hz,
+                            int seconds, uint64_t want_real, uint64_t want_gen) {
+    fg_pacing_t p;
+    uint64_t src_period = 1000000000ull / (uint64_t)src_fps;
+    uint64_t disp_period = 1000000000ull / (uint64_t)disp_hz;
+    uint64_t next_src = 0;
+    uint64_t ticks = (uint64_t)disp_hz * (uint64_t)seconds;
+    uint64_t i;
+    uint64_t real = 0, gen = 0, hold = 0;
+
+    fg_pacing_init(&p, src_period, 0);
+    for (i = 0; i < ticks; i++) {
+        uint64_t t = i * disp_period;
+        int ready = 0;
+        float alpha = 0.0f;
+        while (next_src * src_period <= t) {
+            if (next_src > 0)
+                ready = 1;
+            next_src++;
+        }
+        if (i == 0)
+            ready = 1;
+        switch (fg_pacing_tick(&p, t, ready, &alpha)) {
+        case FG_PACE_REAL: real++; break;
+        case FG_PACE_GENERATED: gen++; break;
+        default: hold++; break;
+        }
+    }
+    printf("INFO  pacing %s: ticks=%llu real=%llu generated=%llu hold=%llu\n",
+           name, (unsigned long long)ticks, (unsigned long long)real,
+           (unsigned long long)gen, (unsigned long long)hold);
+    CHECK(real == want_real && gen == want_gen && hold == 0, name,
+          "real=%llu (want %llu) gen=%llu (want %llu) hold=%llu",
+          (unsigned long long)real, (unsigned long long)want_real,
+          (unsigned long long)gen, (unsigned long long)want_gen,
+          (unsigned long long)hold);
+}
+
+static void test_pacing_scenarios(void) {
+    simulate_pacing("pacing 30->60 over 2s", 30, 60, 2, 60, 60);
+    simulate_pacing("pacing 40->60 over 2s", 40, 60, 2, 80, 40);
+    simulate_pacing("pacing 60->120 over 2s", 60, 120, 2, 120, 120);
+}
+
 int main(void) {
     printf("ps5-framegen core tests (v%s)\n", FG_VERSION);
     test_blend();
     test_motion_quality();
     test_pacing();
+    test_pacing_scenarios();
     test_perf();
     test_tilemap();
 

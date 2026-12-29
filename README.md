@@ -67,7 +67,7 @@ These are from the actual GitHub Actions `host-tests` run, not estimates:
 - 1280×720: blend **2.42 ms/frame**, motion **4.18 ms/frame**.
 - 1920×1080: blend **5.40 ms/frame**, motion **9.75 ms/frame**.
 
-Host CPU ≠ PS5 Zen 2 CPU; the payload's `selftest` prints the corresponding on-device numbers. All other checks (pacing 30→60 split, late-source hold, tilemap bijection, buffer fit) pass.
+Host CPU ≠ PS5 Zen 2 CPU; the payload's `selftest` prints the corresponding on-device numbers. All other checks pass, including scheduler simulations: 30→60 (60 real + 60 generated per 2 s), 40→60 (80 real + 40 generated per 2 s) and 60→120 (120 real + 120 generated per 2 s) with zero holds, plus tilemap bijection and buffer fit.
 
 ## Compatibility summary
 

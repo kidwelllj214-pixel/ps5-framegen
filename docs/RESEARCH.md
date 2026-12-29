@@ -94,6 +94,7 @@ GitHub Actions run on Ubuntu 24.04 runner CPU (`make host-test`):
 - 1280×720: blend 2.42 ms, motion 4.18 ms per generated frame.
 - 1920×1080: blend 5.40 ms, motion 9.75 ms per generated frame.
 - Pacing simulation: 60 display ticks at 60 Hz with 30 fps sources → 30 REAL + 30 GENERATED, alpha ≈ 0.5, zero holds; late source (>1.5 intervals) → HOLD.
+- Extended scheduler simulations over 2 s, all with zero holds: 30→60 = 60 real + 60 generated; 40→60 = 80 real + 40 generated; 60→120 = 120 real + 120 generated. (The demo mode itself renders 30 fps → 60 Hz; 40→60 and 60→120 are scheduler-feasible and cost-bound by the per-frame engine time above.)
 - Tilemap: blit matches index formula and is collision-free on a 128×32 frame; 1080p tiled buffer is 8,912,896 bytes ≤ 32 MiB slot.
 
 ## 5. Performance targets and feasibility
