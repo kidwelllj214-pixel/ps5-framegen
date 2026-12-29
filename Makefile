@@ -22,7 +22,7 @@ else
 endif
 
 ELF := framegen.elf
-CFLAGS := -Wall -Wextra -Werror -O2 -g -Isrc
+CFLAGS := -Wall -Wextra -Werror -O2 -g -Isrc -Isrc/core -Isrc/ps5
 CORE_SRC := src/core/framegen.c src/core/pacing.c src/core/perf.c \
             src/core/scene.c src/core/tilemap.c
 PS5_SRC := src/ps5/main.c src/ps5/log.c src/ps5/sysprobe.c src/ps5/videoout.c
