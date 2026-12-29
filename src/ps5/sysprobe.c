@@ -394,7 +394,7 @@ static void test_mdbg_ro_write(void) {
     }
     memcpy(p, &marker, sizeof(marker));
     (void)mprotect(p, sz, PROT_READ);
-    rc = mdbg_copyin(getpid(), (intptr_t)p, &replacement, sizeof(replacement));
+    rc = mdbg_copyin(getpid(), &replacement, (intptr_t)p, sizeof(replacement));
     memcpy(&after, p, sizeof(after));
     fg_logf("INFO", "probe: mdbg_copyin RO self-test rc=%d before=0x%llx after=0x%llx (%s)",
             rc, (unsigned long long)marker, (unsigned long long)after,
