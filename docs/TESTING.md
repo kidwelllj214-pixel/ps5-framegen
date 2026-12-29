@@ -1,0 +1,118 @@
+# Testing and installation guide
+
+## 1. Get the ELF
+
+- **GitHub Actions artifact:** open the latest run of the `build` workflow on the repository's Actions tab and download `framegen-elf-<sha>`; it contains `framegen.elf`.
+- **GitHub Release:** after a `v*` tag, the release page has `framegen.elf` attached.
+- **Build yourself:** see README (`scripts/build_sdk.sh`, `make`).
+
+Do not rename the ELF unless your loader cares; the payload does not depend on its filename.
+
+## 2. Requirements on the console
+
+- Jailbroken PS5 on firmware 14.42 with an ELF loader reachable on port 9021 (ps5-payload-dev `elfldr`, typically started by your payload manager / kstuff chain).
+- For `probe`: kernel R/W must be active and passed to the payload (standard `elfldr` behaviour on a jailbroken console). `selftest` works without it.
+- For `demo`: no game running; VideoOut must be free. The payload opens its own 1080p output.
+
+## 3. Choose a mode
+
+Default mode is `selftest`. To change it, create `/data/ps5-framegen/mode` containing a single word (`selftest`, `probe` or `demo`). You can create the folder/file with FTP (`ftpsrv`) or your file manager. Some loaders also pass arguments; `argv[1]` overrides the file.
+
+For `demo`, optionally create `/data/ps5-framegen/demo.cfg`:
+
+```
+mode=blend
+seconds=20
+```
+
+`mode=motion` enables block-matching compensation (heavier, better on moving content). `seconds` is 1–300.
+
+## 4. Send the payload
+
+- With the SDK tool: `make send PS5_HOST=<console-ip>` (sends to port 9021).
+- With your payload manager: choose `framegen.elf` and send it as a payload to port 9021.
+- Do **not** load it on top of another payload that owns VideoOut for `demo`; `probe` can run while GTA VI is open. Close other performance payloads (ViceTuner, VI patches) while testing to avoid confounding.
+
+## 5. Logs
+
+- File: `/data/ps5-framegen/framegen.log` (fallback `/tmp/framegen.log` if `/data` is not writable).
+- Kernel log: `/dev/klog` lines prefixed `[framegen]` (use `klogsrv` on port 3232 or your log viewer).
+- A PS5 notification appears on start and completion.
+
+Fetch the log with FTP or `cat /data/ps5-framegen/framegen.log` via a shell payload.
+
+### `selftest` — what to look for
+
+```
+INFO ps5-framegen v0.1.0 starting (mode=selftest, ...)
+INFO kernel args: fw=0x14420000
+INFO selftest: blend  MSE=...
+INFO selftest: motion MSE=... moving_blocks=.../...
+INFO selftest: 1280x720 mode=blend avg=... ms/frame (on-device) ...
+INFO selftest: 1280x720 mode=motion avg=... ms/frame (on-device) ...
+INFO selftest: 1920x1080 mode=blend avg=... ms/frame (on-device) ...
+INFO selftest: 1920x1080 mode=motion avg=... ms/frame (on-device) ...
+```
+
+This gives real PS5 CPU timings; the host CI numbers are not representative of console performance. For 30→60 at 1080p, generated-frame cost should stay under ~33 ms to keep up; blend should be far below that.
+
+### `probe` — what to look for
+
+Run while GTA VI is at the title screen or in-game, ideally in story mode:
+
+```
+INFO probe: read-only GTA VI inspection starting
+INFO SDK firmware profile: 0x14420000 (14.42)
+INFO probe: eboot pid=... tid=PPSA01547 comm=eboot.bin
+INFO probe: GTA VI candidate pid=... title=PPSA01547
+INFO probe: eboot.bin handle=... mapbase=0x...
+INFO probe: libSceVideoOut base=0x... SubmitFlip=0x... SubmitEopFlip=0x...
+INFO probe: eboot .text VMA [...] prot=0x... read_rc=0 bytes=0000000000000000... (execute-only VMA)
+INFO probe: VMAs total=... rw=... scanned_bytes=... GOT_hits=...
+INFO probe: data-only hook surface PRESENT ...
+```
+or `no SubmitFlip pointer found ...` / `no GTA VI process ...`.
+
+Interpretation:
+
+- `prot` without bit 0 (read) = execute-only VMA; `bytes=0000…` confirms XOM.
+- `SubmitFlip=0` means symbol resolution failed for that module (module not loaded in that process or lookup failed).
+- `GOT_hits>0` lists up to 24 candidate addresses. These are findings for the next development step, not an active hook.
+- If kernel R/W is unavailable, the log warns and no process details appear. In that case `selftest` still works.
+
+### `demo` — verifying frames are actually generated
+
+Expect:
+
+```
+INFO demo: 1920x1080 source=30 fps target=60 fps mode=blend seconds=20
+INFO VideoOut opened: 1920x1080 handle=... direct=64 MiB
+INFO demo: DONE frames=... real=... generated=... hold=... elapsed=... out_fps=... gen_avg=... ms ...
+```
+
+Checks that frame generation is operating:
+
+1. Display: smooth moving blocks at a regular cadence (the scene is procedural; blocks move every source frame).
+2. Counts: `generated` ≈ `real` and `out_fps` near 60 for 30 fps source (e.g. 20 s → ~600 real, ~600 generated, ~60 fps); `hold` should be 0 or near 0.
+3. `gen_avg` reflects engine cost per generated frame; `present_avg` includes tile blit + flip wait.
+4. Compare `mode=motion` vs `mode=blend` with the same `seconds`: motion should show fewer doubled edges on the moving blocks, at higher `gen_avg`.
+
+If `out_fps` is far below 60 or `hold` dominates, the CPU/VideoOut cannot keep up at 1080p; try blend mode or shorter runs.
+
+## 6. Troubleshooting
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Payload does not appear | ELF not sent to the loader / wrong port | Re-send to port 9021; check loader logs |
+| Only `klog` shows the start line, file missing | `/data` not writable | Check `/tmp/framegen.log` |
+| `probe` says "no GTA VI process" | Game not running or different title ID | Start GTA VI; check the logged `tid=` lines and report them |
+| `probe` kernel R/W unavailable | Loader did not pass rwpair/rwpipe | Use a standard ps5-payload-dev elfldr-compatible loader on your 14.42 jailbreak |
+| `demo` VideoOut open fails | VideoOut busy (game or another payload owns it) | Close the game and other VideoOut payloads; reboot if needed |
+| `demo` runs but image is wrong/garbled | Tile layout or buffer slot mismatch | Note firmware/display settings and report; tilemap test passes on host, so this would be a hardware-layout issue to fix |
+| Console crash/hang | Experimental payload; kernel access or VideoOut sequence risk | Reboot into jailbreak, reduce to `selftest`, restore from backup if needed — test on a spare profile/save backup |
+
+## 7. Safety
+
+- Back up your PS5 saves before running experimental payloads.
+- `probe` performs no writes to GTA VI. `selftest` writes nothing outside the log. `demo` uses its own direct-memory buffers and closes VideoOut on exit.
+- Do not run during a game update; do not combine with other frame-gen payloads.

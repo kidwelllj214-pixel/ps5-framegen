@@ -1,0 +1,70 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host-side core tests
+        run: make host-test
+
+  payload:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 llvm-18-dev make wget unzip ca-certificates
+
+      - name: Build PS5 payload SDK (v0.50 + 14.42 crt overlay)
+        run: |
+          SDK_DIR="$RUNNER_TEMP/ps5-payload-sdk"
+          LLVM_CONFIG=/usr/bin/llvm-config-18 SDK_DIR="$SDK_DIR" sh scripts/build_sdk.sh
+          echo "PS5_PAYLOAD_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Build framegen.elf
+        run: |
+          make -j2
+          file framegen.elf
+          readelf -h framegen.elf | sed -n '1,20p'
+
+      - name: Upload ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: framegen-elf-${{ github.sha }}
+          path: framegen.elf
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [host-tests, payload]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download built ELF
+        uses: actions/download-artifact@v4
+        with:
+          name: framegen-elf-${{ github.sha }}
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/framegen.elf \
+            --title "ps5-framegen ${{ github.ref_name }}" \
+            --notes "Automated build of framegen.elf from ${{ github.sha }}. See README and docs/COMPATIBILITY.md."

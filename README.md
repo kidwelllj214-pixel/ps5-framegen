@@ -1,0 +1,82 @@
+# ps5-framegen
+
+A research prototype for **screen-space frame generation on PlayStation 5 homebrew**, targeting a jailbroken PS5 on firmware 14.42 and investigating (read-only) the retail digital copy of **GTA VI 01.003.001**.
+
+Repository: <https://github.com/kidwelllj214-pixel/ps5-framegen>
+
+> **Status:** early research prototype (`v0.1.0`). The CPU interpolation engine, scheduler, tiled VideoOut presenter, diagnostic selftest and read-only GTA VI probe are implemented. A live hook into a retail (execute-only) GTA VI process is **not** implemented — the probe tells us whether the data-only surface for one exists. Read `docs/COMPATIBILITY.md` before expecting in-game results.
+
+## What is implemented
+
+| Part | State | Notes |
+|---|---|---|
+| `src/core/framegen.c` — blend and block-matching motion-compensated interpolation | Implemented, host-tested in CI | Pure CPU, works on plain pixel buffers |
+| `src/core/pacing.c` — source/display scheduler | Implemented, host-tested | Real / generated / hold decisions + alpha |
+| `src/core/tilemap.c` — PS5 VideoOut tiled framebuffer layout | Implemented, host-tested | Layout derived from the PS5 SDL driver |
+| `src/core/perf.c`, `scene.c` | Implemented | Timing stats, deterministic benchmark/demo scenes |
+| `src/ps5/videoout.c` — standalone VideoOut presenter | Implemented, compiles; **not yet hardware-tested** | Opens its own 1080p output; does not touch a game |
+| `src/ps5/main.c` modes `selftest`, `demo` | Implemented | `demo` = 30 fps source → 60 fps output with generated frames |
+| `src/ps5/sysprobe.c` mode `probe` | Implemented, **not yet hardware-tested** | Read-only: process/title ID, XOM check, libSceVideoOut resolution, RW-VMA pointer scan |
+| Live in-game attach/hook for GTA VI | **Not implemented** | Requires a data-only hook and injected runtime; see `docs/COMPATIBILITY.md` |
+| GPU (RDNA2) compute interpolation shader | **Not implemented** | The engine is CPU-only in this version |
+
+## Build and run
+
+### Host tests (no console needed)
+
+```sh
+make host-test
+```
+
+Builds `build/test_framegen` and runs correctness tests plus CPU benchmarks for 1280×720 and 1920×1080.
+
+### PS5 payload
+
+Requirements: Linux with `clang-18`, `lld-18`, `llvm-18-dev`, `make`, `wget`, `unzip`. The SDK script pins the exact recipe used by current 14.42 payloads: **ps5-payload-sdk v0.50** plus the **crt object from commit `dfcd88c`** (firmware 14.42 kernel offsets).
+
+```sh
+sh scripts/build_sdk.sh                 # installs SDK to $HOME/ps5-payload-sdk
+export PS5_PAYLOAD_SDK=$HOME/ps5-payload-sdk
+make                                    # builds framegen.elf
+make send PS5_HOST=<ps5-ip>            # sends to elfldr on port 9021
+```
+
+The GitHub Actions workflow runs the host tests, builds the SDK, compiles `framegen.elf`, uploads it as an artifact, and publishes it to a GitHub Release for `v*` tags.
+
+### Payload modes
+
+Choose a mode by writing it to `/data/ps5-framegen/mode` (one word), or pass it as `argv[1]` when your loader supports arguments. Default is `selftest`.
+
+| Mode | What it does | Requirements |
+|---|---|---|
+| `selftest` | Runs blend/motion benchmarks at 720p and 1080p and a synthetic quality test; logs on-device timings | Any jailbroken PS5 + ELF loader |
+| `probe` | Enumerates `eboot.bin` processes, finds GTA VI title IDs (`PPSA01547`, `PPSA38500`, `PPSA29660`), checks eboot `.text` permissions/XOM read, resolves `libSceVideoOut` symbols, scans RW VMAs for `sceVideoOutSubmitFlip` pointers. **Read-only.** | Kernel R/W passed by the ELF loader (e.g. ps5-payload-dev `elfldr`), GTA VI running |
+| `demo` | Standalone 1080p60 VideoOut demo: renders a 30 fps source and presents 60 fps using generated frames. Does not attach to GTA VI. | VideoOut access; close the game first. Optional `/data/ps5-framegen/demo.cfg` (`mode=blend|motion`, `seconds=1..300`) |
+
+Logs go to `/data/ps5-framegen/framegen.log`, `/dev/klog` (prefix `[framegen]`), and a PS5 notification is sent at start and finish.
+
+See [`docs/TESTING.md`](docs/TESTING.md) for deployment, log fields and troubleshooting.
+
+## Compatibility summary
+
+- **Firmware 14.42:** payload is built with the SDK `crt` that contains the `0x14420000` (14.42) kernel profile, exactly as other 14.42-compatible payloads do. On-device status: *compile-verified via CI; runtime not yet verified by the author.*
+- **GTA VI 01.003.001 (retail PS Store digital):** no in-game frame generation is claimed. The `probe` mode exists to measure the actual requirements on your console (XOM state, symbol resolution, GOT surface) without modifying the game. Full analysis: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+- **Technical background and algorithm choices:** [`docs/RESEARCH.md`](docs/RESEARCH.md).
+
+## Repository layout
+
+```
+src/core/    portable C: framegen, pacing, perf, scene, tilemap
+src/ps5/     PS5 payload: main, log, sysprobe, videoout
+tests/       host tests + benchmarks
+scripts/     build_sdk.sh (SDK v0.50 + dfcd88c crt)
+docs/        RESEARCH.md, COMPATIBILITY.md, TESTING.md
+.github/workflows/build.yml
+```
+
+## Credits and licences
+
+- Project code: GPL-3.0-or-later (see `LICENSE`).
+- Built with [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) (GPL-3.0-or-later) and loaded by [elfldr](https://github.com/ps5-payload-dev/elfldr).
+- PS5 VideoOut opening sequence and tiled framebuffer layout follow the [ps5-payload-dev/SDL](https://github.com/ps5-payload-dev/SDL) PS5 video driver (zlib licence, © 2026 John Törnblom).
+- The probe uses SDK kernel/dynlib primitives (`kernel_dynlib_*`, `mdbg_copyout`, `sysctl KERN_PROC_VMMAP`), the same public interfaces used by existing PS5 payloads.
