@@ -81,10 +81,20 @@ For a running GTA VI process:
 
 1. `sysctl(KERN_PROC_PROC)` lists processes; `sceKernelGetAppInfo` + title-ID pattern scan identifies `PPSA01547/38500/29660`.
 2. `sysctl(KERN_PROC_VMMAP, pid)` enumerates VMAs; logs `eboot.bin` `.text` protection, attempts a 16-byte `mdbg_copyout` at `base+0x1000` and reports whether it reads zeros (XOM evidence).
-3. `kernel_dynlib_handle(pid, "libSceVideoOut.sprx")` → `kernel_dynlib_mapbase_addr` and `kernel_dynlib_dlsym` for `sceVideoOutSubmitFlip` and `sceVideoOutSubmitEopFlip`; also logs `libSceAgc` / `libSceGnmDriver` bases if present.
-4. Scans readable+writable VMAs (up to 512 MiB) for 8-byte values equal to the resolved SubmitFlip/EopFlip addresses; logs up to 24 hits as GOT candidates.
+3. `kernel_dynlib_handle(pid, "libSceVideoOut.sprx")` → `kernel_dynlib_mapbase_addr` and `kernel_dynlib_dlsym` for `sceVideoOutSubmitFlip` and `sceVideoOutSubmitEopFlip`; `libSceGnmDriver.sprx` → `sceGnmSubmitCommandBuffers` and `sceGnmSubmitAndFlipCommandBuffers`; also logs `libSceAgc` base if present.
+4. Scans readable+writable VMAs (up to 512 MiB) for 8-byte values equal to any resolved target address; logs up to 24 hits as GOT candidates and per-target hit counts.
 
 Nothing is written to the game. A hit would prove a writable import slot exists; installing a hook still requires injecting a replacement routine into the game's address space (separate step, not implemented).
+
+## 4.5 Measured host results (CI, 2026-12-29)
+
+GitHub Actions run on Ubuntu 24.04 runner CPU (`make host-test`):
+
+- Synthetic motion pair (320×180): blend MSE 128.835 → PSNR 27.03 dB; motion MSE 0.000 → PSNR 99.00 dB; 6/60 blocks with motion.
+- 1280×720: blend 2.42 ms, motion 4.18 ms per generated frame.
+- 1920×1080: blend 5.40 ms, motion 9.75 ms per generated frame.
+- Pacing simulation: 60 display ticks at 60 Hz with 30 fps sources → 30 REAL + 30 GENERATED, alpha ≈ 0.5, zero holds; late source (>1.5 intervals) → HOLD.
+- Tilemap: blit matches index formula and is collision-free on a 128×32 frame; 1080p tiled buffer is 8,912,896 bytes ≤ 32 MiB slot.
 
 ## 5. Performance targets and feasibility
 

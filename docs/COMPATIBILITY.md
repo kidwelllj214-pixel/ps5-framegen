@@ -25,7 +25,7 @@ Your copy: **official digital PS Store purchase**, retail licence, firmware 14.4
 |---|---|
 | Can the payload generate frames *inside GTA VI* today? | **No.** No hook/attach is implemented in v0.1.0. |
 | Does the probe modify the game? | No — read-only sysctls and `mdbg_copyout`. |
-| What does the probe determine? | GTA VI process(es) and title ID, eboot `.text` VMA protection and whether reads return zeros (XOM), `libSceVideoOut` base and addresses of `SubmitFlip`/`SubmitEopFlip`, presence of writable pointers (GOT candidates) to those functions, plus `libSceAgc`/`libSceGnmDriver` presence. |
+| What does the probe determine? | GTA VI process(es) and title ID, eboot `.text` VMA protection and whether reads return zeros (XOM), `libSceVideoOut` base and addresses of `SubmitFlip`/`SubmitEopFlip`, `libSceGnmDriver` base and `sceGnmSubmitCommandBuffers`/`sceGnmSubmitAndFlipCommandBuffers`, presence of writable pointers (GOT candidates) to those functions, plus `libSceAgc` presence. |
 | What does a GOT hit mean? | A writable data-only import pointer exists — the prerequisite for a retail-safe hook. It does **not** mean a working hook exists yet. |
 | What does zero hits mean? | The pointer may be resolved indirectly (e.g. local PLT stub) or outside the 512 MiB scan budget; the probe log says how much was scanned. |
 | Does `demo` work with GTA VI? | It is standalone: close GTA VI first, then run `demo`; it does not overlay the game. |

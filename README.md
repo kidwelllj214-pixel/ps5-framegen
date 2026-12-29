@@ -4,6 +4,8 @@ A research prototype for **screen-space frame generation on PlayStation 5 homebr
 
 Repository: <https://github.com/kidwelllj214-pixel/ps5-framegen>
 
+**Download:** every successful `main` build is published as the rolling **nightly** prerelease on the [Releases page](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) (`framegen.elf` + SHA-256 in notes). Tagged `v*` builds create normal releases. Action artifacts stay available under Actions.
+
 > **Status:** early research prototype (`v0.1.0`). The CPU interpolation engine, scheduler, tiled VideoOut presenter, diagnostic selftest and read-only GTA VI probe are implemented. A live hook into a retail (execute-only) GTA VI process is **not** implemented — the probe tells us whether the data-only surface for one exists. Read `docs/COMPATIBILITY.md` before expecting in-game results.
 
 ## What is implemented
@@ -50,12 +52,22 @@ Choose a mode by writing it to `/data/ps5-framegen/mode` (one word), or pass it 
 | Mode | What it does | Requirements |
 |---|---|---|
 | `selftest` | Runs blend/motion benchmarks at 720p and 1080p and a synthetic quality test; logs on-device timings | Any jailbroken PS5 + ELF loader |
-| `probe` | Enumerates `eboot.bin` processes, finds GTA VI title IDs (`PPSA01547`, `PPSA38500`, `PPSA29660`), checks eboot `.text` permissions/XOM read, resolves `libSceVideoOut` symbols, scans RW VMAs for `sceVideoOutSubmitFlip` pointers. **Read-only.** | Kernel R/W passed by the ELF loader (e.g. ps5-payload-dev `elfldr`), GTA VI running |
+| `probe` | Enumerates `eboot.bin` processes, finds GTA VI title IDs (`PPSA01547`, `PPSA38500`, `PPSA29660`), checks eboot `.text` permissions/XOM read, resolves `libSceVideoOut` symbols (`sceVideoOutSubmitFlip`, `sceVideoOutSubmitEopFlip`) and `libSceGnmDriver` symbols (`sceGnmSubmitCommandBuffers`, `sceGnmSubmitAndFlipCommandBuffers`), scans RW VMAs for pointers to them. **Read-only.** | Kernel R/W passed by the ELF loader (e.g. ps5-payload-dev `elfldr`), GTA VI running |
 | `demo` | Standalone 1080p60 VideoOut demo: renders a 30 fps source and presents 60 fps using generated frames. Does not attach to GTA VI. | VideoOut access; close the game first. Optional `/data/ps5-framegen/demo.cfg` (`mode=blend|motion`, `seconds=1..300`) |
 
 Logs go to `/data/ps5-framegen/framegen.log`, `/dev/klog` (prefix `[framegen]`), and a PS5 notification is sent at start and finish.
 
 See [`docs/TESTING.md`](docs/TESTING.md) for deployment, log fields and troubleshooting.
+
+### Measured results (host CI, 2026-12-29, Ubuntu 24.04 runner CPU)
+
+These are from the actual GitHub Actions `host-tests` run, not estimates:
+
+- Synthetic moving-square test: blend MSE **128.835** (PSNR **27.03 dB**, ghosted) vs motion-compensated MSE **0.000** (PSNR **99.00 dB**), 6/60 blocks moving.
+- 1280×720: blend **2.42 ms/frame**, motion **4.18 ms/frame**.
+- 1920×1080: blend **5.40 ms/frame**, motion **9.75 ms/frame**.
+
+Host CPU ≠ PS5 Zen 2 CPU; the payload's `selftest` prints the corresponding on-device numbers. All other checks (pacing 30→60 split, late-source hold, tilemap bijection, buffer fit) pass.
 
 ## Compatibility summary
 

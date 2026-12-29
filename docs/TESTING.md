@@ -2,8 +2,9 @@
 
 ## 1. Get the ELF
 
-- **GitHub Actions artifact:** open the latest run of the `build` workflow on the repository's Actions tab and download `framegen-elf-<sha>`; it contains `framegen.elf`.
-- **GitHub Release:** after a `v*` tag, the release page has `framegen.elf` attached.
+- **Rolling nightly release (easiest):** [Releases](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) → **Nightly build (main)** → `framegen.elf`. Release notes include the SHA-256.
+- **GitHub Actions artifact:** latest run of the `build` workflow → download `framegen-elf-<sha>`; it contains `framegen.elf`.
+- **Tagged release:** a `v*` tag publishes a normal GitHub Release with `framegen.elf`.
 - **Build yourself:** see README (`scripts/build_sdk.sh`, `make`).
 
 Do not rename the ELF unless your loader cares; the payload does not depend on its filename.
@@ -67,17 +68,21 @@ INFO probe: eboot pid=... tid=PPSA01547 comm=eboot.bin
 INFO probe: GTA VI candidate pid=... title=PPSA01547
 INFO probe: eboot.bin handle=... mapbase=0x...
 INFO probe: libSceVideoOut base=0x... SubmitFlip=0x... SubmitEopFlip=0x...
+INFO probe: libSceAgc base=0x...
+INFO probe: libSceGnmDriver base=0x... SubmitCommandBuffers=0x... SubmitAndFlip=0x...
 INFO probe: eboot .text VMA [...] prot=0x... read_rc=0 bytes=0000000000000000... (execute-only VMA)
 INFO probe: VMAs total=... rw=... scanned_bytes=... GOT_hits=...
+INFO probe: target sceVideoOutSubmitFlip addr=0x... hits=...
+INFO probe: target sceGnmSubmitCommandBuffers addr=0x... hits=...
 INFO probe: data-only hook surface PRESENT ...
 ```
-or `no SubmitFlip pointer found ...` / `no GTA VI process ...`.
+or `no import pointer found ...` / `no GTA VI process ...`.
 
 Interpretation:
 
 - `prot` without bit 0 (read) = execute-only VMA; `bytes=0000…` confirms XOM.
-- `SubmitFlip=0` means symbol resolution failed for that module (module not loaded in that process or lookup failed).
-- `GOT_hits>0` lists up to 24 candidate addresses. These are findings for the next development step, not an active hook.
+- `SubmitFlip=0` (or `SubmitCommandBuffers=0`) means symbol resolution failed for that module (module not loaded in that process or lookup failed).
+- `GOT_hits>0` lists up to 24 candidate addresses with the target name; per-target `hits=` gives totals. These are findings for the next development step, not an active hook.
 - If kernel R/W is unavailable, the log warns and no process details appear. In that case `selftest` still works.
 
 ### `demo` — verifying frames are actually generated

@@ -84,17 +84,22 @@ static void log_fw(void) {
             (v >> 24) & 0xffu, (v >> 16) & 0xffu);
 }
 
-/* Scan one RW VMA for pointers equal to target. Returns hits found. */
-static int scan_vma_for_ptr(pid_t pid, uint64_t start, uint64_t end,
-                            uint64_t target, uint64_t target2,
-                            uint64_t *scanned, int *hits_total) {
+typedef struct probe_target {
+    uint64_t addr;
+    const char *name;
+    int hits;
+} probe_target_t;
+
+/* Scan one RW VMA for pointers equal to any target. */
+static void scan_vma_for_ptrs(pid_t pid, uint64_t start, uint64_t end,
+                              probe_target_t *tg, int ntg,
+                              uint64_t *scanned, int *hits_total) {
     const size_t chunk = 1u << 20; /* 1 MiB */
     uint8_t *buf = (uint8_t *)malloc(chunk);
     uint64_t pos = start & ~7ull;
-    int hits = 0;
 
     if (!buf)
-        return 0;
+        return;
     while (pos < end) {
         uint32_t len = (uint32_t)((end - pos) > chunk ? chunk : (end - pos));
         size_t i;
@@ -103,16 +108,18 @@ static int scan_vma_for_ptr(pid_t pid, uint64_t start, uint64_t end,
         if (mdbg_copyout(pid, (intptr_t)pos, buf, len) == 0) {
             for (i = 0; i + 8 <= len; i += 8) {
                 uint64_t val;
+                int t;
                 memcpy(&val, buf + i, 8);
-                if ((target && val == target) || (target2 && val == target2)) {
-                    if (*hits_total < 24) {
-                        fg_logf("INFO", "probe: GOT? pid=%d addr=0x%llx value=0x%llx (%s)",
-                                (int)pid, (unsigned long long)(pos + i),
-                                (unsigned long long)val,
-                                val == target ? "SubmitFlip" : "SubmitEopFlip");
+                for (t = 0; t < ntg; t++) {
+                    if (tg[t].addr && val == tg[t].addr) {
+                        if (*hits_total < 24) {
+                            fg_logf("INFO", "probe: GOT? pid=%d addr=0x%llx value=0x%llx (%s)",
+                                    (int)pid, (unsigned long long)(pos + i),
+                                    (unsigned long long)val, tg[t].name);
+                        }
+                        tg[t].hits++;
+                        (*hits_total)++;
                     }
-                    (*hits_total)++;
-                    hits++;
                 }
             }
             *scanned += len;
@@ -122,14 +129,16 @@ static int scan_vma_for_ptr(pid_t pid, uint64_t start, uint64_t end,
         pos += (uint64_t)(len - 8);
     }
     free(buf);
-    return hits;
 }
 
 static void probe_game_process(pid_t pid, const char *tid) {
-    unsigned int vh = 0;
-    intptr_t vbase = 0, submit = 0, eop = 0;
+    unsigned int vh = 0, gh = 0;
+    intptr_t vbase = 0, gbase = 0;
+    intptr_t submit = 0, eop = 0, gsub = 0, gflip = 0;
     intptr_t ebase = 0;
     unsigned int eh = 0;
+    probe_target_t tg[4];
+    int ntg = 0, t;
     uint64_t scan_budget = 512ull * 1024ull * 1024ull;
     uint64_t scanned = 0;
     int hits = 0;
@@ -137,6 +146,7 @@ static void probe_game_process(pid_t pid, const char *tid) {
     size_t vm_sz = 0;
     uint8_t *vm_buf = NULL;
 
+    memset(tg, 0, sizeof(tg));
     fg_logf("INFO", "probe: GTA VI candidate pid=%d title=%s", (int)pid, tid);
     log_fw();
     if (!kernel_get_proc(pid))
@@ -157,6 +167,16 @@ static void probe_game_process(pid_t pid, const char *tid) {
         fg_logf("INFO", "probe: libSceVideoOut base=0x%llx SubmitFlip=0x%llx SubmitEopFlip=0x%llx",
                 (unsigned long long)vbase, (unsigned long long)submit,
                 (unsigned long long)eop);
+        if (submit) {
+            tg[ntg].addr = (uint64_t)submit;
+            tg[ntg].name = "sceVideoOutSubmitFlip";
+            ntg++;
+        }
+        if (eop) {
+            tg[ntg].addr = (uint64_t)eop;
+            tg[ntg].name = "sceVideoOutSubmitEopFlip";
+            ntg++;
+        }
     } else {
         fg_logf("WARN", "probe: libSceVideoOut.sprx not found in pid %d", (int)pid);
     }
@@ -165,9 +185,23 @@ static void probe_game_process(pid_t pid, const char *tid) {
         vbase = kernel_dynlib_mapbase_addr(pid, vh);
         fg_logf("INFO", "probe: libSceAgc base=0x%llx", (unsigned long long)vbase);
     }
-    if (kernel_dynlib_handle(pid, "libSceGnmDriver.sprx", &vh) == 0) {
-        vbase = kernel_dynlib_mapbase_addr(pid, vh);
-        fg_logf("INFO", "probe: libSceGnmDriver base=0x%llx", (unsigned long long)vbase);
+    if (kernel_dynlib_handle(pid, "libSceGnmDriver.sprx", &gh) == 0) {
+        gbase = kernel_dynlib_mapbase_addr(pid, gh);
+        gsub = kernel_dynlib_dlsym(pid, gh, "sceGnmSubmitCommandBuffers");
+        gflip = kernel_dynlib_dlsym(pid, gh, "sceGnmSubmitAndFlipCommandBuffers");
+        fg_logf("INFO", "probe: libSceGnmDriver base=0x%llx SubmitCommandBuffers=0x%llx SubmitAndFlip=0x%llx",
+                (unsigned long long)gbase, (unsigned long long)gsub,
+                (unsigned long long)gflip);
+        if (gsub) {
+            tg[ntg].addr = (uint64_t)gsub;
+            tg[ntg].name = "sceGnmSubmitCommandBuffers";
+            ntg++;
+        }
+        if (gflip) {
+            tg[ntg].addr = (uint64_t)gflip;
+            tg[ntg].name = "sceGnmSubmitAndFlipCommandBuffers";
+            ntg++;
+        }
     }
 
     if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0) {
@@ -224,7 +258,7 @@ static void probe_game_process(pid_t pid, const char *tid) {
 
             if ((prot & 3u) == 3u) {
                 rw_vmas++;
-                if (submit && scanned < scan_budget) {
+                if (ntg > 0 && scanned < scan_budget) {
                     uint64_t budget_end = start + (scan_budget - scanned);
                     uint64_t s = start;
                     uint64_t e = end;
@@ -233,17 +267,19 @@ static void probe_game_process(pid_t pid, const char *tid) {
                     if (e > budget_end)
                         e = budget_end;
                     if (e > s)
-                        scan_vma_for_ptr(pid, s, e, (uint64_t)submit,
-                                         (uint64_t)eop, &scanned, &hits);
+                        scan_vma_for_ptrs(pid, s, e, tg, ntg, &scanned, &hits);
                 }
             }
         }
         fg_logf("INFO", "probe: VMAs total=%d rw=%d scanned_bytes=%llu GOT_hits=%d (cap 512 MiB)",
                 total_vmas, rw_vmas, (unsigned long long)scanned, hits);
+        for (t = 0; t < ntg; t++)
+            fg_logf("INFO", "probe: target %s addr=0x%llx hits=%d", tg[t].name,
+                    (unsigned long long)tg[t].addr, tg[t].hits);
         if (hits > 0)
-            fg_logf("INFO", "probe: data-only hook surface PRESENT (pointer to SubmitFlip in writable memory)");
-        else if (submit)
-            fg_logf("INFO", "probe: no SubmitFlip pointer found in RW memory within budget (may be resolved indirectly or scan incomplete)");
+            fg_logf("INFO", "probe: data-only hook surface PRESENT (pointer to an import in writable memory)");
+        else if (ntg > 0)
+            fg_logf("INFO", "probe: no import pointer found in RW memory within budget (may be resolved indirectly or scan incomplete)");
         if (!logged_text)
             fg_logf("WARN", "probe: could not identify eboot .text VMA");
     }
