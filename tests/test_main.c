@@ -1,8 +1,10 @@
 /*
  * test_main.c - host-side tests and benchmarks for the ps5-framegen core.
  *
- * Build: cc -O2 -std=c11 -Wall -Wextra -Werror -Isrc tests/test_main.c \
- *            src/core/*.c -lm -o build/test_framegen
+ * Build: cc -O2 -std=c11 -Wall -Wextra -Werror -Isrc -Isrc/core \
+ *            tests/test_main.c src/core/framegen.c src/core/pacing.c \
+ *            src/core/perf.c src/core/scene.c src/core/tilemap.c -lm \
+ *            -o build/test_framegen
  */
 #define _POSIX_C_SOURCE 200809L
 

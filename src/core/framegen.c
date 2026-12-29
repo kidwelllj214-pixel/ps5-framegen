@@ -388,9 +388,6 @@ double fg_mse(const fg_frame_t *a, const fg_frame_t *b) {
     uint32_t w, h, y, x;
     double sum = 0.0;
 
-    if (check_frames(a, b, a) != 0) {
-        /* check_frames requires out==a with matching dimensions; it is fine */
-    }
     if (!a || !b || !a->pixels || !b->pixels || a->width != b->width ||
         a->height != b->height)
         return -1.0;

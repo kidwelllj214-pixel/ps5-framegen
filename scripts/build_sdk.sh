@@ -26,9 +26,9 @@ wget -q -O "$WORK/sdk.zip" \
     "https://github.com/ps5-payload-dev/sdk/releases/download/${SDK_VERSION}/ps5-payload-sdk.zip"
 echo "${SDK_SHA256}  $WORK/sdk.zip" | sha256sum -c -
 rm -rf "$SDK_DIR"
-mkdir -p "$WORK/unzip" "$SDK_DIR"
+mkdir -p "$WORK/unzip"
 unzip -q -d "$WORK/unzip" "$WORK/sdk.zip"
-mv "$WORK/unzip/ps5-payload-sdk/." "$SDK_DIR/"
+mv "$WORK/unzip/ps5-payload-sdk" "$SDK_DIR"
 
 echo "[sdk] overlaying crt from ${CRT_REV}"
 wget -q -O "$WORK/crt.tar.gz" \

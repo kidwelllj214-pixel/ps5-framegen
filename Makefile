@@ -28,7 +28,7 @@ CORE_SRC := src/core/framegen.c src/core/pacing.c src/core/perf.c \
 PS5_SRC := src/ps5/main.c src/ps5/log.c src/ps5/sysprobe.c src/ps5/videoout.c
 PS5_LIBS := -lSceVideoOut -lSceSystemService
 
-HOST_CFLAGS := -O2 -std=c11 -Wall -Wextra -Werror -Isrc
+HOST_CFLAGS := -O2 -std=c11 -Wall -Wextra -Werror -Isrc -Isrc/core
 
 all: $(ELF)
 
