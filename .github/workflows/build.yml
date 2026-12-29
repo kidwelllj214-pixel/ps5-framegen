@@ -80,10 +80,10 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             gh release create "${GITHUB_REF_NAME}" $ASSETS \
               --title "ps5-framegen ${GITHUB_REF_NAME}" \
-              --notes "Automated build from ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} See README and docs/COMPATIBILITY.md."
+              --notes "Automated build from ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} Download: https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/framegen.elf https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/framegen-demo.elf https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/framegen-probe.elf See README and docs/COMPATIBILITY.md."
           else
             gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
             gh release create nightly $ASSETS --prerelease \
               --title "Nightly build (main)" \
-              --notes "Rolling build of main @ ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} Experimental; see docs/COMPATIBILITY.md and docs/TESTING.md."
+              --notes "Rolling build of main @ ${GITHUB_SHA}. framegen.elf = selftest default (reads /data/ps5-framegen/mode); framegen-demo.elf = demo default (standalone, close the game); framegen-probe.elf = probe default (GTA VI running, read-only). SHA-256: ${SUMS} Download: https://github.com/${GITHUB_REPOSITORY}/releases/download/nightly/framegen.elf https://github.com/${GITHUB_REPOSITORY}/releases/download/nightly/framegen-demo.elf https://github.com/${GITHUB_REPOSITORY}/releases/download/nightly/framegen-probe.elf Experimental; see docs/COMPATIBILITY.md and docs/TESTING.md."
           fi

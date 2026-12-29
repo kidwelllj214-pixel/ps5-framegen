@@ -5,9 +5,9 @@ A research prototype for **screen-space frame generation on PlayStation 5 homebr
 Repository: <https://github.com/kidwelllj214-pixel/ps5-framegen>
 
 **Download:** every successful `main` build is published on the [Releases page](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) as the rolling **nightly** prerelease, with three ready-to-send payloads:
-- `framegen.elf` — default mode `selftest`
-- `framegen-demo.elf` — default mode `demo` (standalone 30→60 demo; close GTA VI first)
-- `framegen-probe.elf` — default mode `probe` (read-only GTA VI inspection; run with GTA VI open)
+- [`framegen.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen.elf) — default mode `selftest`
+- [`framegen-demo.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-demo.elf) — default mode `demo` (standalone 30→60 demo; close GTA VI first)
+- [`framegen-probe.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-probe.elf) — default mode `probe` (read-only GTA VI inspection; run with GTA VI open)
 
 Release notes list each file's SHA-256. Tagged `v*` builds create normal releases. Action artifacts stay available under Actions.
 

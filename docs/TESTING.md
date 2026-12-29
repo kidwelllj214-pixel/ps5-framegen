@@ -2,10 +2,10 @@
 
 ## 1. Get the ELF
 
-- **Rolling nightly release (easiest):** [Releases](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) → **Nightly build (main)**. Three payloads are attached:
-  - `framegen.elf` — starts in `selftest` (also honours `/data/ps5-framegen/mode`)
-  - `framegen-demo.elf` — starts directly in `demo` (standalone; close GTA VI first)
-  - `framegen-probe.elf` — starts directly in `probe` (run with GTA VI open)
+- **Rolling nightly release (easiest):** [Releases](https://github.com/kidwelllj214-pixel/ps5-framegen/releases) → **Nightly build (main)**. Direct download links:
+  - [`framegen.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen.elf) — starts in `selftest` (also honours `/data/ps5-framegen/mode`)
+  - [`framegen-demo.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-demo.elf) — starts directly in `demo` (standalone; close GTA VI first)
+  - [`framegen-probe.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-probe.elf) — starts directly in `probe` (run with GTA VI open)
   Release notes include SHA-256 for each file.
 - **GitHub Actions artifact:** latest run of the `build` workflow → download `framegen-elf-<sha>`; it contains all three ELFs.
 - **Tagged release:** a `v*` tag publishes a normal GitHub Release with the three ELFs.
