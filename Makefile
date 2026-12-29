@@ -54,12 +54,13 @@ send: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)
 
 clean:
-	rm -f framegen.elf framegen-demo.elf framegen-probe.elf build/test_framegen
+	rm -f framegen.elf framegen-demo.elf framegen-probe.elf framegen-hook.elf build/test_framegen
 	rmdir build 2>/dev/null || true
 
 variants:
 	$(MAKE) MODE=selftest
 	$(MAKE) MODE=demo
 	$(MAKE) MODE=probe
+	$(MAKE) MODE=hook
 
 .PHONY: all host-test test send clean variants

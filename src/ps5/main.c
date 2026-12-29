@@ -327,7 +327,10 @@ int main(int argc, char **argv) {
     fg_logf("INFO", "kernel args: fw=0x%08x", kernel_get_fw_version());
     fg_notify("starting %s", mode);
 
-    if (strcmp(mode, "probe") == 0) {
+    if (strcmp(mode, "hook") == 0) {
+        rc = fg_hook_run();
+        fg_notify("hook done, see hook.txt");
+    } else if (strcmp(mode, "probe") == 0) {
         rc = fg_probe_run();
         fg_notify("probe done, see framegen.log");
     } else if (strcmp(mode, "demo") == 0) {

@@ -12,7 +12,8 @@
 | Exact firmware checks in our code | None: no hard-coded firmware offsets; only the SDK's firmware profile table is used | Source review |
 | v0.2.0 `probe` wider scan | **Ran on hardware**: 4048 readable VMAs / 2 GiB in ~7.5 s, 2 hook pointers found in read-only memory | v0.2.0 log on user console |
 | v0.3.0 `probe` hit details / exec census / RO-write self-test | **Ran on hardware**: hits identified (1× `sceVideoOutSubmitFlip`, 1× `sceGnmSubmitAndFlipCommandBuffers`, read-only `prot=0x1`); 13 writable+executable VMAs exist; plain `mdbg_copyin` did not modify a read-only page | v0.3.0 log on user console |
-| v0.4.0 `probe` mprotect+write test and summary file | Builds in CI, **not yet run on hardware** | Pending a console run |
+| v0.4.0 `probe` write test + summary file | **Ran on hardware**: `mdbg_copyin` blocked on both RW and RO test pages (`wr_rc=1`); `kernel_mprotect` returned 0 (`mp_before=0x1`) but the write still relies on a working primitive — `kernel_proc_copyin` has a page-table + direct-map fallback | v0.4.0 summary on user console |
+| v0.5.0 `hook` mode (data-only GOT trampoline + call counter) | Builds in CI, **not yet run on hardware** | Pending a console run |
 
 What can break at runtime:
 
@@ -49,7 +50,12 @@ The v0.2.0 scan (replacing the v0.1.1 512 MiB RW cap) is a two-pass readable-VMA
 - Both hit slots are in read-only memory (`prot=0x1`, no path): `hit[0]` is the `sceVideoOutSubmitFlip` pointer and `hit[1]` the `sceGnmSubmitAndFlipCommandBuffers` pointer. Neighbouring qwords were dumped in the log.
 - v0.4.0 therefore tests the remaining write path: `kernel_mprotect(pid, page, size, RW)` → `mdbg_copyin` → restore `RO`, and writes a compact `/data/ps5-framegen/summary.txt` with just the key values.
 
-| Question | Answer in this release (v0.4.0) |
+### Observed on your console (v0.4.0 `summary.txt`)
+
+- `ro_write rw=blocked ro=blocked mprotect=blocked mp_before=0x1 mp_rc=0 wr_rc=1 restore_rc=0`: `mdbg_copyin` did not modify even a plain writable test page (returned 1), so the write primitive for the hook must be `kernel_proc_copyin` (SDK implementation tries `mdbg_copyin` first, then walks the target page tables and writes through `KERNEL_ADDRESS_DMAP_BASE` with `kernel_copyin`).
+- v0.5.0 adds mode `hook`: self-tests `kernel_proc_copyin` on own RW and RO pages (aborts before touching the game if either fails), resolves `sceGnmSubmitAndFlipCommandBuffers`, finds its GOT slot with the same scan, finds a 128-byte zero run in a WX VMA, writes a 30-byte trampoline that atomically increments a call counter then jumps to the original function, patches the read-only GOT slot with `kernel_proc_copyin`, logs the counter for 15 s (`hook.cfg` `seconds=1..120`), and restores the slot and the original code bytes. Output: `/data/ps5-framegen/hook.txt` + `framegen.log`.
+
+| Question | Answer in this release (v0.5.0) |
 |---|---|
 | Can the payload generate frames *inside GTA VI* today? | **No.** No hook/attach is implemented. |
 | Does the probe modify the game? | No — read-only sysctls and `mdbg_copyout`. |
@@ -81,10 +87,11 @@ None of steps 2–4 are claimed here.
 | `probe` v0.1.1 | Ran (kernel R/W, dynlib, XOM check, 512 MiB RW scan) | Read-only on running game | Hardware-tested on user console |
 | `probe` v0.2.0 | Ran (readable scan, 2 GiB, 2 hook pointers in RO memory found) | Read-only on running 01.003.001 | Hardware-tested on user console |
 | `probe` v0.3.0 | Ran (hits identified, WX VMAs found, mdbg RO write blocked) | Read-only on running 01.003.001 | Hardware-tested on user console |
-| `probe` v0.4.0 | Builds in CI | Read-only; mprotect+write test + summary file | Pending hardware run |
+| `probe` v0.4.0 | Ran (mdbg blocked, mprotect rc=0, summary.txt written) | Read-only on running 01.003.001 | Hardware-tested on user console |
+| `hook` v0.5.0 | Builds in CI | Temporarily patches Gnm flip GOT slot, counts calls, restores | Pending hardware run |
 | `demo` v0.1.1 | Ran; 1200 flips in 20 s, 60 fps logged; visual output over VSH unconfirmed | Standalone only (game closed) | Hardware-run on user console (log) |
 | In-game frame generation | — | **Not implemented** | — |
 
 ## 4. Honest statement
 
-This repository is a genuine PS5 frame-generation research project: it contains a tested CPU interpolation engine, a real VideoOut presentation path with the PS5 tiled framebuffer layout, a scheduler, and a read-only GTA VI probe run on a jailbroken 14.42 console against the retail digital GTA VI 01.003.001. The probe identified 2 pointers to the flip functions in read-only memory (`sceVideoOutSubmitFlip`, `sceGnmSubmitAndFlipCommandBuffers`) and 13 writable+executable VMAs — the hook surface and a place to put hook code exist — but no hook is implemented and no in-game frames are generated yet. v0.4.0 checks whether changing the VMA protection with `kernel_mprotect` makes the read-only GOT slots writable.
+This repository is a genuine PS5 frame-generation research project: it contains a tested CPU interpolation engine, a real VideoOut presentation path with the PS5 tiled framebuffer layout, a scheduler, and a read-only GTA VI probe run on a jailbroken 14.42 console against the retail digital GTA VI 01.003.001. The probe identified 2 pointers to the flip functions in read-only memory (`sceVideoOutSubmitFlip`, `sceGnmSubmitAndFlipCommandBuffers`) and 13 writable+executable VMAs; v0.5.0 adds the first live data-only hook mode that redirects the Gnm flip GOT slot through a trampoline in WX memory, counts calls, and restores everything. It still generates **no in-game frames** and does not claim to.

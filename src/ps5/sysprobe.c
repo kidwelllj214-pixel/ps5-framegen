@@ -787,3 +787,431 @@ int fg_probe_run(void) {
     }
     return 0;
 }
+
+
+static pid_t find_gta6_pid(char tid_out[16]) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t size = 0;
+    uint8_t *buf, *p;
+    pid_t found = -1;
+
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0)
+        return -1;
+    buf = (uint8_t *)malloc(size);
+    if (!buf)
+        return -1;
+    if (sysctl(mib, 4, buf, &size, NULL, 0) != 0) {
+        free(buf);
+        return -1;
+    }
+    for (p = buf; p + offsetof(struct kinfo_proc, ki_comm) <= buf + size;) {
+        struct kinfo_proc *ki = (struct kinfo_proc *)p;
+        uint8_t info[0x100];
+        char tid[16];
+        pid_t pid;
+
+        if (ki->ki_structsize <= 0)
+            break;
+        p += ki->ki_structsize;
+        pid = ki->ki_pid;
+        if (pid <= 0 || strncmp(ki->ki_comm, "eboot.bin", 9) != 0)
+            continue;
+        memset(info, 0, sizeof(info));
+        if (sceKernelGetAppInfo(pid, info) != 0)
+            continue;
+        find_tid(info, sizeof(info), tid);
+        if (is_gta6_tid(tid)) {
+            found = pid;
+            snprintf(tid_out, 16, "%s", tid);
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+static int get_vmmap(pid_t pid, uint8_t **out, size_t *out_sz) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)pid};
+    size_t vm_sz = 0;
+    uint8_t *buf;
+
+    if (sysctl(mib, 4, NULL, &vm_sz, NULL, 0) != 0 || vm_sz == 0)
+        return -1;
+    vm_sz += vm_sz / 4u + 4096u;
+    buf = (uint8_t *)malloc(vm_sz);
+    if (!buf)
+        return -1;
+    if (sysctl(mib, 4, buf, &vm_sz, NULL, 0) != 0) {
+        free(buf);
+        return -1;
+    }
+    *out = buf;
+    *out_sz = vm_sz;
+    return 0;
+}
+
+/* Find a 128-byte zero run in a writable+executable VMA of the target. */
+static int find_wx_zero_space(pid_t pid, const uint8_t *vm_buf, size_t vm_sz,
+                              uint64_t *addr_out, uint64_t *vma_start_out,
+                              uint64_t *vma_end_out) {
+    const uint8_t *ptr = vm_buf;
+    uint8_t *buf = (uint8_t *)malloc(65536 + 32);
+    int tried = 0;
+
+    if (!buf)
+        return -1;
+    while (ptr + offsetof(struct kinfo_vmentry, kve_path) <= vm_buf + vm_sz) {
+        const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)ptr;
+        uint64_t start, end, size, scan_start, scan_len;
+        uint32_t prot;
+        size_t i;
+
+        if (kv->kve_structsize <= 0 ||
+            ptr + (size_t)kv->kve_structsize > vm_buf + vm_sz)
+            break;
+        ptr += (size_t)kv->kve_structsize;
+        start = (uint64_t)kv->kve_start;
+        end = (uint64_t)kv->kve_end;
+        if (end <= start)
+            continue;
+        prot = (uint32_t)kv->kve_protection;
+        if ((prot & 7u) != 7u)
+            continue;
+        size = end - start;
+        if (size < 512)
+            continue;
+        scan_len = size < 65536ull ? size : 65536ull;
+        scan_start = (end - scan_len) & ~15ull;
+        scan_len = end - scan_start;
+        if (scan_len > 65536ull)
+            scan_len = 65536ull;
+        if (mdbg_copyout(pid, (intptr_t)scan_start, buf, (size_t)scan_len) == 0) {
+            for (i = 0; i + 128 <= (size_t)scan_len; i += 16) {
+                size_t k;
+                for (k = 0; k < 128; k++) {
+                    if (buf[i + k] != 0)
+                        break;
+                }
+                if (k == 128) {
+                    *addr_out = scan_start + i;
+                    *vma_start_out = start;
+                    *vma_end_out = end;
+                    free(buf);
+                    return 0;
+                }
+            }
+        }
+        tried++;
+        if (tried >= 16)
+            break;
+    }
+    free(buf);
+    return -1;
+}
+
+static int load_hook_seconds(void) {
+    FILE *f = fopen("/data/ps5-framegen/hook.cfg", "r");
+    int seconds = 15;
+
+    if (!f)
+        return seconds;
+    {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            char *eq;
+            trim_line(line);
+            eq = strchr(line, '=');
+            if (!eq)
+                continue;
+            *eq = 0;
+            if (strcmp(line, "seconds") == 0) {
+                long v = strtol(eq + 1, NULL, 10);
+                if (v >= 1 && v <= 120)
+                    seconds = (int)v;
+            }
+        }
+    }
+    fclose(f);
+    return seconds;
+}
+
+static void put_u64(uint8_t *p, uint64_t v) {
+    memcpy(p, &v, 8);
+}
+
+int fg_hook_run(void) {
+    pid_t self = getpid();
+    pid_t pid;
+    char tid[16];
+    unsigned int gh = 0;
+    intptr_t gflip;
+    uint8_t *vm_buf = NULL;
+    size_t vm_sz = 0;
+    probe_cfg_t cfg;
+    probe_target_t tg[1];
+    probe_scan_t ps;
+    uint64_t slot = 0, slot_orig = 0;
+    uint64_t code_addr = 0, code_vma_start = 0, code_vma_end = 0;
+    uint8_t code[128], orig_code[128], check[128];
+    uint64_t counter_addr;
+    int rc_w, rc_r, rc_p, rc_q, rc_s, rc_sr, rc_c;
+    int seconds;
+    long ps_page = sysconf(_SC_PAGESIZE);
+    size_t pgsz = ps_page > 0 ? (size_t)ps_page : 4096u;
+    uint8_t *testp = NULL;
+
+    fg_logf("INFO", "hook: GTA VI data-only hook test starting");
+    g_summary = fopen("/data/ps5-framegen/hook.txt", "w");
+    summaryf("ps5-framegen v%s hook summary", FG_VERSION);
+
+    /* 1. Self-test: can kernel_proc_copyin write RW and RO pages of our own? */
+    testp = (uint8_t *)mmap(NULL, pgsz, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (testp == MAP_FAILED) {
+        testp = NULL;
+        fg_logf("ERROR", "hook: self-test mmap failed (errno=%d)", errno);
+        summaryf("selftest mmap_failed");
+        goto out_fail;
+    }
+    {
+        uint64_t marker = 0x1122334455667788ull;
+        uint64_t r1 = 0xaaaabbbbccccddddull;
+        uint64_t r2 = 0x0102030405060708ull;
+        uint64_t after = 0;
+        int rc1, rc2;
+        int ok_rw, ok_ro;
+
+        memcpy(testp, &marker, 8);
+        rc1 = kernel_proc_copyin(self, &r1, (unsigned long)testp, 8);
+        memcpy(&after, testp, 8);
+        ok_rw = (rc1 == 0 && after == r1);
+
+        memcpy(testp, &marker, 8);
+        (void)mprotect(testp, pgsz, PROT_READ);
+        rc2 = kernel_proc_copyin(self, &r2, (unsigned long)testp, 8);
+        memcpy(&after, testp, 8);
+        ok_ro = (rc2 == 0 && after == r2);
+
+        fg_logf("INFO", "hook: kernel_proc_copyin self-test rw=%s ro=%s (rc_rw=%d rc_ro=%d)",
+                ok_rw ? "works" : "blocked", ok_ro ? "works" : "blocked", rc1, rc2);
+        summaryf("selftest rw=%s ro=%s rc_rw=%d rc_ro=%d",
+                 ok_rw ? "works" : "blocked", ok_ro ? "works" : "blocked", rc1, rc2);
+        munmap(testp, pgsz);
+        testp = NULL;
+        if (!ok_rw || !ok_ro) {
+            fg_logf("ERROR", "hook: write self-test failed; not touching the game");
+            summaryf("result=selftest_failed");
+            goto out_fail;
+        }
+    }
+
+    /* 2. Find GTA VI and resolve sceGnmSubmitAndFlipCommandBuffers. */
+    tid[0] = 0;
+    pid = find_gta6_pid(tid);
+    if (pid <= 0) {
+        fg_logf("ERROR", "hook: no GTA VI process found; start the game in story mode");
+        summaryf("result=no_game");
+        goto out_fail;
+    }
+    fg_logf("INFO", "hook: pid=%d tid=%s", (int)pid, tid);
+    summaryf("pid=%d tid=%s", (int)pid, tid);
+
+    if (kernel_dynlib_handle(pid, "libSceGnmDriver.sprx", &gh) != 0) {
+        fg_logf("ERROR", "hook: libSceGnmDriver.sprx not found in pid %d", (int)pid);
+        summaryf("result=no_gnm");
+        goto out_fail;
+    }
+    gflip = kernel_dynlib_dlsym(pid, gh, "sceGnmSubmitAndFlipCommandBuffers");
+    if (!gflip) {
+        fg_logf("ERROR", "hook: sceGnmSubmitAndFlipCommandBuffers not resolved");
+        summaryf("result=no_symbol");
+        goto out_fail;
+    }
+    fg_logf("INFO", "hook: sceGnmSubmitAndFlipCommandBuffers=0x%llx",
+            (unsigned long long)gflip);
+    summaryf("gflip=0x%llx", (unsigned long long)gflip);
+
+    if (get_vmmap(pid, &vm_buf, &vm_sz) != 0) {
+        fg_logf("ERROR", "hook: KERN_PROC_VMMAP failed");
+        summaryf("result=no_vmmap");
+        goto out_fail;
+    }
+
+    /* 3. Locate the GOT slot that holds the pointer. */
+    memset(tg, 0, sizeof(tg));
+    tg[0].addr = (uint64_t)gflip;
+    tg[0].name = "sceGnmSubmitAndFlipCommandBuffers";
+    load_probe_cfg(&cfg);
+    memset(&ps, 0, sizeof(ps));
+    ps.pid = pid;
+    ps.tg = tg;
+    ps.ntg = 1;
+    ps.scan_ro = cfg.scan_ro;
+    ps.budget = cfg.budget_bytes;
+    ps.next_progress = SCAN_PROGRESS_STEP;
+    ps.t0 = probe_now_ns();
+    ps.buf = (uint8_t *)malloc(1u << 20);
+    if (!ps.buf) {
+        fg_logf("ERROR", "hook: out of memory for scan buffer");
+        summaryf("result=oom");
+        goto out_fail;
+    }
+    scan_pass(&ps, vm_buf, vm_sz, 0, cfg.small_vma_bytes);
+    scan_pass(&ps, vm_buf, vm_sz, 1, cfg.small_vma_bytes);
+    fg_logf("INFO", "hook: slot scan scanned_bytes=%llu hits=%d elapsed_ms=%llu",
+            (unsigned long long)ps.scanned, ps.hits,
+            (unsigned long long)((probe_now_ns() - ps.t0) / 1000000ull));
+    free(ps.buf);
+    if (ps.n_rec <= 0) {
+        fg_logf("ERROR", "hook: no pointer slot found for sceGnmSubmitAndFlipCommandBuffers");
+        summaryf("result=no_slot");
+        goto out_fail;
+    }
+    slot = ps.rec[0].slot;
+    if (kernel_proc_copyout(pid, (unsigned long)slot, &slot_orig, 8) != 0) {
+        fg_logf("ERROR", "hook: could not read slot 0x%llx", (unsigned long long)slot);
+        summaryf("result=slot_read_failed");
+        goto out_fail;
+    }
+    fg_logf("INFO", "hook: slot=0x%llx value=0x%llx vma=[0x%llx..0x%llx] prot=0x%x",
+            (unsigned long long)slot, (unsigned long long)slot_orig,
+            (unsigned long long)ps.rec[0].vma_start,
+            (unsigned long long)ps.rec[0].vma_end, (unsigned)ps.rec[0].prot);
+    summaryf("slot=0x%llx slot_value=0x%llx slot_vma=0x%llx-0x%llx prot=0x%x",
+             (unsigned long long)slot, (unsigned long long)slot_orig,
+             (unsigned long long)ps.rec[0].vma_start,
+             (unsigned long long)ps.rec[0].vma_end, (unsigned)ps.rec[0].prot);
+
+    /* 4. Find WX space for a small trampoline. */
+    if (find_wx_zero_space(pid, vm_buf, vm_sz, &code_addr, &code_vma_start,
+                           &code_vma_end) != 0) {
+        fg_logf("ERROR", "hook: no zero space found in a WX VMA");
+        summaryf("result=no_wx_space");
+        goto out_fail;
+    }
+    fg_logf("INFO", "hook: code area=0x%llx in WX VMA [0x%llx..0x%llx]",
+            (unsigned long long)code_addr, (unsigned long long)code_vma_start,
+            (unsigned long long)code_vma_end);
+    summaryf("code=0x%llx wx_vma=0x%llx-0x%llx", (unsigned long long)code_addr,
+             (unsigned long long)code_vma_start,
+             (unsigned long long)code_vma_end);
+
+    /* 5. Build trampoline: push rax; mov rax,counter; lock inc [rax];
+     *    mov rax,orig; xchg [rsp],rax; ret */
+    counter_addr = code_addr + 64;
+    memset(code, 0, sizeof(code));
+    {
+        size_t o = 0;
+        code[o++] = 0x50;
+        code[o++] = 0x48; code[o++] = 0xB8;
+        put_u64(&code[o], counter_addr); o += 8;
+        code[o++] = 0xF0; code[o++] = 0x48; code[o++] = 0xFF; code[o++] = 0x00;
+        code[o++] = 0x48; code[o++] = 0xB8;
+        put_u64(&code[o], (uint64_t)gflip); o += 8;
+        code[o++] = 0x48; code[o++] = 0x87; code[o++] = 0x04; code[o++] = 0x24;
+        code[o++] = 0xC3;
+    }
+    if (kernel_proc_copyout(pid, (unsigned long)code_addr, orig_code,
+                            sizeof(orig_code)) != 0) {
+        fg_logf("ERROR", "hook: could not read original code area");
+        summaryf("result=code_read_failed");
+        goto out_fail;
+    }
+    rc_w = kernel_proc_copyin(pid, code, (unsigned long)code_addr, sizeof(code));
+    rc_r = kernel_proc_copyout(pid, (unsigned long)code_addr, check, sizeof(check));
+    fg_logf("INFO", "hook: code write rc=%d read_rc=%d verify=%s",
+            rc_w, rc_r, (rc_w == 0 && rc_r == 0 && memcmp(code, check, sizeof(code)) == 0)
+            ? "ok" : "FAIL");
+    summaryf("code_write rc=%d verify=%s", rc_w,
+             (rc_w == 0 && rc_r == 0 && memcmp(code, check, sizeof(code)) == 0) ? "ok" : "FAIL");
+    if (rc_w != 0 || rc_r != 0 || memcmp(code, check, sizeof(code)) != 0) {
+        (void)kernel_proc_copyin(pid, orig_code, (unsigned long)code_addr, sizeof(orig_code));
+        summaryf("result=code_write_failed");
+        goto out_fail;
+    }
+
+    /* 6. Patch the GOT slot to point at the trampoline. */
+    {
+        uint64_t newval = code_addr;
+        uint64_t readback = 0;
+        rc_p = kernel_proc_copyin(pid, &newval, (unsigned long)slot, 8);
+        rc_q = kernel_proc_copyout(pid, (unsigned long)slot, &readback, 8);
+        fg_logf("INFO", "hook: slot patch rc=%d read_rc=%d readback=0x%llx (%s)",
+                rc_p, rc_q, (unsigned long long)readback,
+                (rc_p == 0 && rc_q == 0 && readback == code_addr) ? "ok" : "FAIL");
+        summaryf("patch rc=%d read_rc=%d readback=0x%llx ok=%s", rc_p, rc_q,
+                 (unsigned long long)readback,
+                 (rc_p == 0 && rc_q == 0 && readback == code_addr) ? "yes" : "no");
+        if (rc_p != 0 || rc_q != 0 || readback != code_addr) {
+            (void)kernel_proc_copyin(pid, &slot_orig, (unsigned long)slot, 8);
+            (void)kernel_proc_copyin(pid, orig_code, (unsigned long)code_addr,
+                                     sizeof(orig_code));
+            summaryf("result=patch_failed");
+            goto out_fail;
+        }
+    }
+
+    /* 7. Stay alive and poll the call counter. */
+    seconds = load_hook_seconds();
+    fg_logf("INFO", "hook: ACTIVE for %d s (counter at 0x%llx); stay in game",
+            seconds, (unsigned long long)counter_addr);
+    summaryf("active_seconds=%d", seconds);
+    fg_notify("hook active %d s", seconds);
+    {
+        uint64_t t0 = probe_now_ns();
+        uint64_t last_log = t0;
+        uint64_t calls = 0;
+
+        while (probe_now_ns() - t0 < (uint64_t)seconds * 1000000000ull) {
+            usleep(250000);
+            calls = 0;
+            if (kernel_proc_copyout(pid, (unsigned long)counter_addr, &calls, 8) != 0)
+                calls = 0;
+            if (probe_now_ns() - last_log >= 2000000000ull) {
+                fg_logf("INFO", "hook: calls=%llu elapsed=%.1fs",
+                        (unsigned long long)calls,
+                        (double)(probe_now_ns() - t0) / 1e9);
+                last_log = probe_now_ns();
+            }
+        }
+        fg_logf("INFO", "hook: active phase done calls=%llu", (unsigned long long)calls);
+        summaryf("calls=%llu", (unsigned long long)calls);
+    }
+
+    /* 8. Restore the slot and the code area. */
+    rc_s = kernel_proc_copyin(pid, &slot_orig, (unsigned long)slot, 8);
+    {
+        uint64_t rb = 0;
+        rc_sr = kernel_proc_copyout(pid, (unsigned long)slot, &rb, 8);
+        fg_logf("INFO", "hook: slot restore rc=%d read_rc=%d now=0x%llx (%s)",
+                rc_s, rc_sr, (unsigned long long)rb,
+                (rc_s == 0 && rc_sr == 0 && rb == slot_orig) ? "ok" : "FAIL");
+        summaryf("restore_slot rc=%d read_rc=%d now=0x%llx ok=%s", rc_s, rc_sr,
+                 (unsigned long long)rb,
+                 (rc_s == 0 && rc_sr == 0 && rb == slot_orig) ? "yes" : "no");
+    }
+    usleep(300000);
+    rc_c = kernel_proc_copyin(pid, orig_code, (unsigned long)code_addr,
+                              sizeof(orig_code));
+    fg_logf("INFO", "hook: code restore rc=%d", rc_c);
+    summaryf("restore_code rc=%d", rc_c);
+    fg_logf("INFO", "hook: DONE (hook removed, game untouched now)");
+    summaryf("result=done");
+    free(vm_buf);
+    if (g_summary) {
+        fclose(g_summary);
+        g_summary = NULL;
+    }
+    return 0;
+
+out_fail:
+    if (testp)
+        munmap(testp, pgsz);
+    free(vm_buf);
+    summaryf("result=failed");
+    if (g_summary) {
+        fclose(g_summary);
+        g_summary = NULL;
+    }
+    return -1;
+}

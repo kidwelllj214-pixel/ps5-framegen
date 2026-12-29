@@ -6,6 +6,7 @@
   - [`framegen.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen.elf) — starts in `selftest` (also honours `/data/ps5-framegen/mode`)
   - [`framegen-demo.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-demo.elf) — starts directly in `demo` (standalone; close GTA VI first)
   - [`framegen-probe.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-probe.elf) — starts directly in `probe` (run with GTA VI open)
+  - [`framegen-hook.elf`](https://github.com/kidwelllj214-pixel/ps5-framegen/releases/download/nightly/framegen-hook.elf) — starts directly in `hook` (GTA VI running; temporary GOT hook test, auto-restores)
   Release notes include SHA-256 for each file.
 - **GitHub Actions artifact:** latest run of the `build` workflow → download `framegen-elf-<sha>`; it contains all three ELFs.
 - **Tagged release:** a `v*` tag publishes a normal GitHub Release with the three ELFs.
@@ -21,7 +22,7 @@ Do not rename the ELF unless your loader cares; the payload does not depend on i
 
 ## 3. Choose a mode
 
-Default mode is `selftest`. To change it, create `/data/ps5-framegen/mode` containing a single word (`selftest`, `probe` or `demo`). You can create the folder/file with FTP (`ftpsrv`) or your file manager. Some loaders also pass arguments; `argv[1]` overrides the file.
+Default mode is `selftest`. To change it, create `/data/ps5-framegen/mode` containing a single word (`selftest`, `probe`, `demo` or `hook`). You can create the folder/file with FTP (`ftpsrv`) or your file manager. Some loaders also pass arguments; `argv[1]` overrides the file.
 
 For `demo`, optionally create `/data/ps5-framegen/demo.cfg`:
 
@@ -42,6 +43,14 @@ scan_ro=1
 
 `budget_mb` is the total bytes scanned (1–12288, default 2048). `small_vma_mb` sets the "small VMA" pass threshold (1–256, default 32): readable VMAs up to that size are scanned first, then the rest. `scan_ro=0` restricts the scan to writable VMAs only (default scans all readable VMAs, including read-only ones).
 
+For `hook`, optionally create `/data/ps5-framegen/hook.cfg`:
+
+```
+seconds=15
+```
+
+`seconds` is how long the temporary hook stays installed (1–120, default 15). The hook is removed and the original GOT slot and code bytes are restored before the payload exits.
+
 ## 4. Send the payload
 
 - With the SDK tool: `make send PS5_HOST=<console-ip>` (sends to port 9021).
@@ -59,7 +68,7 @@ Fetch the log with FTP or `cat /data/ps5-framegen/framegen.log` via a shell payl
 ### `selftest` — what to look for
 
 ```
-INFO ps5-framegen v0.4.0 starting (mode=selftest, ...)
+INFO ps5-framegen v0.5.0 starting (mode=selftest, ...)
 INFO kernel args: fw=0x14420000
 INFO selftest: blend  MSE=...
 INFO selftest: motion MSE=... moving_blocks=.../...
@@ -126,6 +135,31 @@ Interpretation:
 - v0.2.0 on the user's console reported: 1013 VMAs, 350 RW, 4048 VMAs / 2 GiB scanned in ~7.5 s (budget exhausted, `copy_fail=0`), all four flip-function code VMAs execute-only (`prot=0x4`), **2 hits in read-only memory (`prot=0x1`)**, `data-only hook surface PRESENT`.
 - v0.3.0 on the user's console reported: hits were 1× `sceVideoOutSubmitFlip` and 1× `sceGnmSubmitAndFlipCommandBuffers` (both `prot=0x1`); 13 writable+executable VMAs exist; plain `mdbg_copyin` reported rc=0 but did not modify a read-only page.
 - If kernel R/W is unavailable, the log warns and no process details appear. In that case `selftest` still works.
+
+### `hook` — temporary data-only hook test
+
+Built as `framegen-hook.elf`. Run with GTA VI running. Expect:
+
+```
+INFO hook: GTA VI data-only hook test starting
+INFO hook: kernel_proc_copyin self-test rw=works ro=works (rc_rw=0 rc_ro=0)
+INFO hook: pid=... tid=PPSA01547
+INFO hook: sceGnmSubmitAndFlipCommandBuffers=0x...
+INFO hook: slot scan scanned_bytes=... hits=... elapsed_ms=...
+INFO hook: slot=0x... value=0x... vma=[0x.....0x...] prot=0x1
+INFO hook: code area=0x... in WX VMA [0x.....0x...]
+INFO hook: code write rc=0 read_rc=0 verify=ok
+INFO hook: slot patch rc=0 read_rc=0 readback=0x... (ok)
+INFO hook: ACTIVE for 15 s (counter at 0x...); stay in game
+INFO hook: calls=... elapsed=2.0s
+...
+INFO hook: active phase done calls=...
+INFO hook: slot restore rc=0 read_rc=0 now=0x... (ok)
+INFO hook: code restore rc=0
+INFO hook: DONE (hook removed, game untouched now)
+```
+
+`hook.txt` in `/data/ps5-framegen/` has the same key results in a short form. If `calls` stays 0, the game did not call through that GOT slot (it uses another path); if the self-test says `blocked`, nothing in the game is touched.
 
 ### `demo` — verifying frames are actually generated
 

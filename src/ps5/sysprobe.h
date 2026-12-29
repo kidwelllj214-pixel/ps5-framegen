@@ -6,3 +6,4 @@
 #pragma once
 
 int fg_probe_run(void);
+int fg_hook_run(void);
